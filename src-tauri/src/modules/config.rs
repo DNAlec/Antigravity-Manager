@@ -1,8 +1,46 @@
 use serde_json;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{fs, path::Path, sync::Mutex};
 
 use super::account::get_data_dir;
 use crate::models::AppConfig;
+
+static CLI_SILENT_MODE_OVERRIDE: AtomicBool = AtomicBool::new(false);
+
+fn parse_bool_env_value(val: Option<&str>) -> bool {
+    val.map(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+    .unwrap_or(false)
+}
+
+/// Enable silent mode for the current process (via `--silent-mode` CLI flag).
+pub fn set_cli_silent_mode_override(enabled: bool) {
+    CLI_SILENT_MODE_OVERRIDE.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns true if silent mode is forced by `--silent-mode` or env vars (`ABV_SILENT_MODE` / `ANTIGRAVITY_SILENT_MODE`).
+pub fn is_runtime_silent_mode_override() -> bool {
+    CLI_SILENT_MODE_OVERRIDE.load(Ordering::Relaxed)
+        || parse_bool_env_value(std::env::var("ABV_SILENT_MODE").ok().as_deref())
+        || parse_bool_env_value(std::env::var("ANTIGRAVITY_SILENT_MODE").ok().as_deref())
+}
+
+/// Effective silent mode state given an already-loaded `AppConfig`.
+pub fn is_silent_mode_effective(config: &AppConfig) -> bool {
+    config.silent_mode || is_runtime_silent_mode_override()
+}
+
+/// Returns true if silent mode is active via runtime overrides or persisted `gui_config.json`.
+pub fn is_silent_mode_enabled() -> bool {
+    if is_runtime_silent_mode_override() {
+        return true;
+    }
+    load_app_config().map(|c| c.silent_mode).unwrap_or(false)
+}
 
 const CONFIG_FILE: &str = "gui_config.json";
 
@@ -236,6 +274,29 @@ pub fn parse_and_migrate_config(content: &str) -> Result<(AppConfig, bool), Stri
             modified = true;
         }
 
+        if builtin_version < 2 {
+            // 升级至版本 2：注入精确辅助模型映射（默认 expose: false；用户已有该 key 时不覆盖，删除后不复活）
+            let key = "gemini-3.1-flash-lite-preview";
+            if !custom_mapping.contains_key(key) {
+                custom_mapping.insert(
+                    key.to_string(),
+                    serde_json::Value::String("auto:background".to_string()),
+                );
+            }
+            if !custom_mapping_expose.contains_key(key) {
+                custom_mapping_expose.insert(key.to_string(), serde_json::Value::Bool(false));
+            }
+            proxy.as_object_mut().unwrap().insert(
+                "builtin_mapping_version".to_string(),
+                serde_json::Value::Number(2.into()),
+            );
+            proxy.as_object_mut().unwrap().insert(
+                "custom_mapping_expose".to_string(),
+                serde_json::Value::Object(custom_mapping_expose.clone()),
+            );
+            modified = true;
+        }
+
         // 旧出厂默认 flash_high = 16384 或 32768。只在首次启动且模式为 default 时改成官方 -1。
         if let Some(tb) = proxy
             .get_mut("thinking_budget")
@@ -377,6 +438,69 @@ pub fn parse_and_migrate_config(content: &str) -> Result<(AppConfig, bool), Stri
 /// Compatibility entry point for internal full snapshots; stale writes still fail.
 pub fn save_app_config(config: &AppConfig) -> Result<(), String> {
     save_app_config_versioned(config).map(|_| ())
+}
+
+pub fn update_app_config_if(
+    mutator: impl FnOnce(&mut AppConfig) -> bool,
+) -> Result<(AppConfig, bool), String> {
+    let _guard = CONFIG_FILE_LOCK
+        .lock()
+        .map_err(|_| "Configuration lock poisoned")?;
+    let path = get_data_dir()?.join(CONFIG_FILE);
+    let mut config = load_at(&path)?;
+    let changed = mutator(&mut config);
+    if changed {
+        config = write_at(&path, config)?;
+    }
+    Ok((config, changed))
+}
+
+#[cfg(test)]
+pub(crate) struct TestDataDirGuard {
+    _env_lock: std::sync::MutexGuard<'static, ()>,
+    _config_lock: std::sync::MutexGuard<'static, ()>,
+    prev_env: Option<String>,
+    pub dir: std::path::PathBuf,
+}
+
+#[cfg(test)]
+impl TestDataDirGuard {
+    pub fn new(prefix: &str) -> Self {
+        // Acquire TEST_CONFIG_LOCK before SHARED_TEST_ENV_LOCK (same order as commands::proxy::tests)
+        // so tests writing gui_config.json via ProxyPoolManager cannot race ABV_DATA_DIR.
+        let config_lock = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let env_lock = crate::modules::account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev_env = std::env::var("ABV_DATA_DIR").ok();
+        let dir = std::env::temp_dir().join(format!(
+            "ag_test_{}_{}",
+            prefix,
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test data dir");
+        std::env::set_var("ABV_DATA_DIR", &dir);
+        Self {
+            _env_lock: env_lock,
+            _config_lock: config_lock,
+            prev_env,
+            dir,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDataDirGuard {
+    fn drop(&mut self) {
+        if let Some(ref prev) = self.prev_env {
+            std::env::set_var("ABV_DATA_DIR", prev);
+        } else {
+            std::env::remove_var("ABV_DATA_DIR");
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 #[cfg(test)]

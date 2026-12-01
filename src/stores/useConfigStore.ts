@@ -19,7 +19,18 @@ export function normalizeLanguageCode(code: string): string {
 }
 
 const coordinator = new ConfigCoordinator(
-    { load: configService.loadConfig, save: configService.saveConfig },
+    {
+        load: configService.loadConfig,
+        save: async config => {
+            const saved = await configService.saveConfig(config);
+            const { isTauri } = await import('../utils/env');
+            if (isTauri()) {
+                const { invoke } = await import('@tauri-apps/api/core');
+                await invoke('set_window_theme', { theme: saved.theme }).catch(() => {});
+            }
+            return saved;
+        },
+    },
     config => useConfigStore.setState({ config }),
 );
 

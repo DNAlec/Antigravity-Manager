@@ -16,6 +16,9 @@
     <img src="https://img.shields.io/badge/Tauri-v2-orange?style=flat-square" alt="Tauri">
     <img src="https://img.shields.io/badge/Backend-Rust-red?style=flat-square" alt="Rust">
     <img src="https://img.shields.io/badge/Frontend-React-61DAFB?style=flat-square" alt="React">
+    <a href="https://github.com/sponsors/lbjlaq">
+      <img src="https://img.shields.io/github/sponsors/lbjlaq?style=flat-square&logo=githubsponsors&logoColor=white&color=ea4aaa&label=Sponsor" alt="GitHub Sponsors">
+    </a>
     <img src="https://img.shields.io/badge/License-CC--BY--NC--SA--4.0-lightgrey?style=flat-square" alt="License">
   </p>
 
@@ -43,6 +46,18 @@
 
 通过本应用，您可以将常见的 Web 端 Session (Google/Anthropic) 转化为标准化的 API 接口，消除不同厂商间的协议鸿沟。
 
+## 📦 版本选型与一键下载
+
+本仓库提供两个定位互补的版本与三条独立发布通道（两个版本共用 `~/.antigravity_tools/` 账号数据，支持同机并存免冲突）：
+
+| 版本 / 通道 | 核心定位 | 适合人群 | 直达下载 / Homebrew 一键安装 |
+| :--- | :--- | :--- | :--- |
+| **🚀 Antigravity Tools（正式版）** | 全功能本地 AI 协议反代网关（`main` 分支） | 需要 OpenAI / Anthropic Claude / Gemini 本地 API 转发、Docker / 无头服务端部署 | **[下载正式版 (Latest)](https://github.com/lbjlaq/Antigravity-Manager/releases/latest)** · `brew install --cask antigravity-tools` |
+| **🧪 Antigravity Tools（Beta 预览版）** | 抢先体验最新模型与协议适配（`beta` 分支） | 愿意尝鲜并反馈问题的进阶用户 | **[下载预览版 (Preview)](https://github.com/lbjlaq/Antigravity-Manager/releases/tag/preview)** |
+| **⚡ Antigravity Manager（纯净零反代版）** | 轻量原生四宿主热切、双池配额监控、本地遥测与 `am` CLI（[`antigravity-manager` 分支](https://github.com/lbjlaq/Antigravity-Manager/tree/antigravity-manager)） | 只需无感切号、监控配额与本地 Token 统计，不需要本地反代服务 | **[下载纯净版 (Manager)](https://github.com/lbjlaq/Antigravity-Manager/releases/tag/antigravity-manager)** · `brew install --cask antigravity-manager` |
+
+> 首次使用 Homebrew 请先执行一次 `brew tap lbjlaq/antigravity-manager https://github.com/lbjlaq/Antigravity-Manager`，随后即可按需安装上方任意版本。
+
 ## 💖 赞助商 (Sponsors)
 
 | 赞助商 (Sponsor) | 简介 (Description) |
@@ -54,9 +69,17 @@
 
 ### ☕ 支持项目 (Support)
 
-如果您觉得本项目对您有所帮助，欢迎打赏作者！
+如果您觉得本项目对您有所帮助，欢迎通过 [GitHub Sponsors](https://github.com/sponsors/lbjlaq) 或扫码打赏支持作者！希望将您的个人头像或品牌 Logo 展示在本项目 README？欢迎在 GitHub Sponsors 选择 **README Backer（$25/月）** 或 **Silver Sponsor（$150/月）** 档位。
 
-<a href="https://www.buymeacoffee.com/Ctrler" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-green.png" alt="请我喝杯咖啡" style="height: 60px !important; width: 217px !important;"></a>
+<p align="center">
+  <a href="https://github.com/sponsors/lbjlaq" target="_blank" rel="noopener noreferrer">
+    <img src="https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors" height="48" />
+  </a>
+  &nbsp;&nbsp;
+  <a href="https://www.buymeacoffee.com/Ctrler" target="_blank" rel="noopener noreferrer">
+    <img src="https://cdn.buymeacoffee.com/buttons/v2/default-green.png" alt="请我喝杯咖啡" height="48" />
+  </a>
+</p>
 
 | 支付宝 (Alipay) | 微信支付 (WeChat) | Buy Me a Coffee |
 | :---: | :---: | :---: |
@@ -214,6 +237,81 @@ antigravity-server
 # 运行方式 2: 纯代理极简模式（完全关闭 Web 界面以极致省电 / 防局域网扫描）
 antigravity-server --no-web
 ```
+
+### 选项 E: Linux / Windows 服务器原生 Headless 部署
+针对专用服务器，每个版本都会发布独立的 Headless 安装包，内含对应平台的原生 `antigravity-server` 二进制与 Web UI 资源（`dist/`）。一键安装脚本仅下载并解压，不会安装桌面 GUI：
+
+```bash
+# Linux（自动识别 x86_64 / aarch64）
+curl -fsSL https://raw.githubusercontent.com/lbjlaq/Antigravity-Manager/main/scripts/install-headless.sh | bash
+```
+
+```powershell
+# Windows x64 (PowerShell)
+irm https://raw.githubusercontent.com/lbjlaq/Antigravity-Manager/main/scripts/install-headless.ps1 | iex
+```
+
+#### 安装脚本参数
+
+**Linux（`install-headless.sh`）**——在命令前以环境变量设置：
+
+| 变量 | 说明 | 默认值 |
+|---|---|---|
+| `INSTALL_DIR` | **安装目录**，`antigravity-server` 与 `dist/` 放置于此 | `$HOME/.local/antigravity-server` |
+| `VERSION` | 要安装的版本（如 `5.0.4`，带不带 `v` 均可） | 最新 release |
+| `DRY_RUN` | 设为 `1` 时只打印操作、不实际执行 | `0` |
+| `REPO` | 源仓库（fork 时可覆盖） | `lbjlaq/Antigravity-Manager` |
+| `GITHUB_MIRROR` | 下载代理前缀，如 `https://gh-proxy.org/` | 直连 GitHub |
+| `ASSET_DIR` | 本地资产目录（离线测试用，跳过下载） | 空 |
+
+> 镜像仅作用于归档下载，不代理 GitHub API。若因 API 限流导致版本探测失败，请显式传入 `VERSION=x.y.z`。
+
+示例——自定义安装路径与指定版本：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lbjlaq/Antigravity-Manager/main/scripts/install-headless.sh \
+  | INSTALL_DIR=/opt/antigravity-server VERSION=5.0.4 bash
+```
+
+**Windows（`install-headless.ps1`）**——以 PowerShell 参数传入：
+
+| 参数 | 说明 | 默认值 |
+|---|---|---|
+| `-InstallDir` | **安装目录**，`antigravity-server.exe` 与 `dist\` 放置于此 | `$env:LOCALAPPDATA\AntigravityServer` |
+| `-Version` | 要安装的版本（如 `5.0.4`） | 最新 release |
+| `-DryRun` | 只打印操作、不实际执行 | 关 |
+| `-Repo` | 源仓库（fork 时可覆盖） | `lbjlaq/Antigravity-Manager` |
+| `-GithubMirror` | 下载代理前缀，如 `https://gh-proxy.org/` | 直连 GitHub |
+| `-AssetDir` | 本地资产目录（离线测试用） | 空 |
+
+`irm ... | iex` 管道形式无法传参。若需指定版本或安装路径，请以 scriptblock 方式调用：
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/lbjlaq/Antigravity-Manager/main/scripts/install-headless.ps1))) -InstallDir "$env:LOCALAPPDATA\AntigravityServer" -Version 5.0.4
+```
+
+两个安装脚本都会把二进制与 `dist/` 同级放在安装目录下，布局如下：
+
+```
+<INSTALL_DIR>/
+  antigravity-server(.exe)
+  dist/
+  VERSION
+```
+
+启动服务（headless 默认绑定 `0.0.0.0:8045`，生产环境请设置 `ABV_API_KEY`，仅本机访问可加 `ABV_BIND_LOCAL_ONLY=1`）：
+
+```bash
+ABV_API_KEY='your-key' ./antigravity-server -p 8045
+```
+
+> [!NOTE]
+> headless 二进制链接了 GTK/WebKit，Debian/Ubuntu 需先安装运行库：
+> `sudo apt-get install -y libgtk-3-0 libwebkit2gtk-4.1-0 libjavascriptcoregtk-4.1-0 libsoup-3.0-0 libgdk-pixbuf-2.0-0`
+> （用 `ldd antigravity-server | grep 'not found'` 校验，应无输出）。
+
+> [!NOTE]
+> 安装脚本仅下载与解压文件，**不会**注册任何系统服务。进程管理请使用 systemd / NSSM / 任务计划程序。
 
 > [!TIP]
 > **🧪 Beta / 预览版镜像拉取**：

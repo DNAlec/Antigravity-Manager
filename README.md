@@ -16,6 +16,9 @@
     <img src="https://img.shields.io/badge/Tauri-v2-orange?style=flat-square" alt="Tauri">
     <img src="https://img.shields.io/badge/Backend-Rust-red?style=flat-square" alt="Rust">
     <img src="https://img.shields.io/badge/Frontend-React-61DAFB?style=flat-square" alt="React">
+    <a href="https://github.com/sponsors/lbjlaq">
+      <img src="https://img.shields.io/github/sponsors/lbjlaq?style=flat-square&logo=githubsponsors&logoColor=white&color=ea4aaa&label=Sponsor" alt="GitHub Sponsors">
+    </a>
     <img src="https://img.shields.io/badge/License-CC--BY--NC--SA--4.0-lightgrey?style=flat-square" alt="License">
   </p>
 
@@ -43,6 +46,18 @@
 
 By leveraging this app, you can transform common Web Sessions (Google/Anthropic) into standardized API interfaces, completely eliminating the protocol gap between different providers.
 
+## 📦 Editions & Quick Download
+
+Choose the channel that best fits your workflow (both editions share `~/.antigravity_tools/` seamlessly and can run side-by-side):
+
+| Edition / Channel | Positioning | Best For | Direct Download / Homebrew |
+| :--- | :--- | :--- | :--- |
+| **🚀 Antigravity Tools (Stable)** | Full AI protocol proxy &amp; relay gateway (`main`) | Local OpenAI / Anthropic Claude / Gemini API conversion, Docker &amp; headless deployment | **[Download Latest](https://github.com/lbjlaq/Antigravity-Manager/releases/latest)** · `brew install --cask antigravity-tools` |
+| **🧪 Antigravity Tools (Beta Preview)** | Early-access preview builds (`beta`) | Testing upcoming model routing &amp; protocol adaptations | **[Download Preview](https://github.com/lbjlaq/Antigravity-Manager/releases/tag/preview)** |
+| **⚡ Antigravity Manager (Zero-Proxy)** | Lightweight native 4-host switcher, dual-pool quota monitor, local SQLite telemetry &amp; `am` CLI ([`antigravity-manager`](https://github.com/lbjlaq/Antigravity-Manager/tree/antigravity-manager)) | Seamless account switching &amp; quota monitoring without running a local proxy | **[Download Manager](https://github.com/lbjlaq/Antigravity-Manager/releases/tag/antigravity-manager)** · `brew install --cask antigravity-manager` |
+
+> First time using Homebrew? Run `brew tap lbjlaq/antigravity-manager https://github.com/lbjlaq/Antigravity-Manager` once, then install either cask above.
+
 ## 💖 Sponsors
 
 | Sponsor | Description |
@@ -54,9 +69,17 @@ By leveraging this app, you can transform common Web Sessions (Google/Anthropic)
 
 ### ☕ Support
 
-If you find this project helpful, feel free to buy me a coffee!
+If you find this project helpful, feel free to support ongoing development via [GitHub Sponsors](https://github.com/sponsors/lbjlaq) or Buy Me a Coffee! Want your GitHub avatar or logo featured in this README? Choose the **README Backer ($25/mo)** or **Silver Sponsor ($150/mo)** tier on GitHub Sponsors.
 
-<a href="https://www.buymeacoffee.com/Ctrler" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-green.png" alt="Buy Me A Coffee" style="height: 60px !important; width: 217px !important;"></a>
+<p align="center">
+  <a href="https://github.com/sponsors/lbjlaq" target="_blank" rel="noopener noreferrer">
+    <img src="https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors" height="48" />
+  </a>
+  &nbsp;&nbsp;
+  <a href="https://www.buymeacoffee.com/Ctrler" target="_blank" rel="noopener noreferrer">
+    <img src="https://cdn.buymeacoffee.com/buttons/v2/default-green.png" alt="Buy Me A Coffee" height="48" />
+  </a>
+</p>
 
 | Alipay | WeChat Pay | Buy Me a Coffee |
 | :---: | :---: | :---: |
@@ -214,6 +237,82 @@ antigravity-server
 # Run mode 2: Pure proxy mode (completely disables Web UI to save battery & eliminate LAN attack surface)
 antigravity-server --no-web
 ```
+
+### Option E: Linux / Windows Server Headless (Native, no GUI)
+
+For dedicated servers, each release publishes standalone headless archives containing the native `antigravity-server` binary plus the Web UI assets (`dist/`). One-line installers download and unpack them without installing the desktop GUI:
+
+```bash
+# Linux (x86_64 / aarch64 auto-detected)
+curl -fsSL https://raw.githubusercontent.com/lbjlaq/Antigravity-Manager/main/scripts/install-headless.sh | bash
+```
+
+```powershell
+# Windows x64 (PowerShell)
+irm https://raw.githubusercontent.com/lbjlaq/Antigravity-Manager/main/scripts/install-headless.ps1 | iex
+```
+
+#### Installer parameters
+
+**Linux (`install-headless.sh`)** — set as environment variables before the command:
+
+| Variable | Description | Default |
+|---|---|---|
+| `INSTALL_DIR` | **Installation directory** where `antigravity-server` and `dist/` are placed | `$HOME/.local/antigravity-server` |
+| `VERSION` | Release version to install (e.g. `5.0.4`, with or without `v`) | latest release |
+| `DRY_RUN` | Set to `1` to print actions without executing | `0` |
+| `REPO` | Source repository (override for forks) | `lbjlaq/Antigravity-Manager` |
+| `GITHUB_MIRROR` | Download proxy prefix, e.g. `https://gh-proxy.org/` | direct GitHub |
+| `ASSET_DIR` | Local asset directory for offline testing (skips download) | unset |
+
+> The mirror only applies to archive downloads; it does not proxy the GitHub API. If version detection fails due to API rate limits, pass `VERSION=x.y.z` explicitly.
+
+Example — custom install path and a specific version:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lbjlaq/Antigravity-Manager/main/scripts/install-headless.sh \
+  | INSTALL_DIR=/opt/antigravity-server VERSION=5.0.4 bash
+```
+
+**Windows (`install-headless.ps1`)** — pass as PowerShell parameters:
+
+| Parameter | Description | Default |
+|---|---|---|
+| `-InstallDir` | **Installation directory** where `antigravity-server.exe` and `dist\` are placed | `$env:LOCALAPPDATA\AntigravityServer` |
+| `-Version` | Release version to install (e.g. `5.0.4`) | latest release |
+| `-DryRun` | Print actions without executing | off |
+| `-Repo` | Source repository (override for forks) | `lbjlaq/Antigravity-Manager` |
+| `-GithubMirror` | Download proxy prefix, e.g. `https://gh-proxy.org/` | direct GitHub |
+| `-AssetDir` | Local asset directory for offline testing | unset |
+
+The `irm ... | iex` pipe form cannot pass parameters. To specify a version or install path, invoke the script as a scriptblock:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/lbjlaq/Antigravity-Manager/main/scripts/install-headless.ps1))) -InstallDir "$env:LOCALAPPDATA\AntigravityServer" -Version 5.0.4
+```
+
+Both installers place the binary and `dist/` as siblings under the install directory. The layout is:
+
+```
+<INSTALL_DIR>/
+  antigravity-server(.exe)
+  dist/
+  VERSION
+```
+
+Then start the server (headless mode binds `0.0.0.0:8045` by default — set `ABV_API_KEY` for production and `ABV_BIND_LOCAL_ONLY=1` for localhost-only):
+
+```bash
+ABV_API_KEY='your-key' ./antigravity-server -p 8045
+```
+
+> [!NOTE]
+> The headless binary links against GTK/WebKit. On Debian/Ubuntu install the runtime libs first:
+> `sudo apt-get install -y libgtk-3-0 libwebkit2gtk-4.1-0 libjavascriptcoregtk-4.1-0 libsoup-3.0-0 libgdk-pixbuf-2.0-0`
+> (verify with `ldd antigravity-server | grep 'not found'` — it should print nothing).
+
+> [!NOTE]
+> These installers only download and unpack files; they do **not** register any system service. Use systemd / NSSM / Task Scheduler for process management.
 
 > [!TIP]
 > **🧪 Pulling Beta / Preview Images**:

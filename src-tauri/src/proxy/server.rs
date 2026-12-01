@@ -90,8 +90,6 @@ pub struct AppState {
     pub custom_mapping: Arc<tokio::sync::RwLock<std::collections::HashMap<String, String>>>,
     pub request_timeout: u64, // API 请求超时(秒)
     #[allow(dead_code)]
-    pub thought_signature_map: Arc<tokio::sync::Mutex<std::collections::HashMap<String, String>>>, // 思维链签名映射 (ID -> Signature)
-    #[allow(dead_code)]
     pub upstream_proxy: Arc<tokio::sync::RwLock<crate::proxy::config::UpstreamProxyConfig>>,
     pub upstream: Arc<crate::proxy::upstream::client::UpstreamClient>,
     pub monitor: Arc<crate::proxy::monitor::ProxyMonitor>,
@@ -267,7 +265,7 @@ impl axum::extract::FromRef<AppState> for Arc<RwLock<crate::proxy::ProxySecurity
     }
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct ErrorResponse {
     error: String,
 }
@@ -278,6 +276,12 @@ struct AccountResponse {
     email: String,
     name: Option<String>,
     priority: u8,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    model_priorities: HashMap<String, u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_access: Option<crate::models::account::ModelAccessRule>,
     is_current: bool,
     disabled: bool,
     disabled_reason: Option<String>,
@@ -387,6 +391,9 @@ fn to_account_response(
         email: account.email.clone(),
         name: account.name.clone(),
         priority: account.priority,
+        model_priorities: account.model_priorities.clone(),
+        custom_label: account.custom_label.clone(),
+        model_access: account.model_access.clone(),
         is_current: current_id.as_ref() == Some(&account.id),
         disabled: account.disabled,
         disabled_reason: account.disabled_reason.clone(),
@@ -432,6 +439,19 @@ fn to_account_response(
 }
 
 /// Axum 服务器实例
+/// 默认最大 HTTP 请求体限制（256 MB）：避免多份 PDF / 多模态长程工具调用（如 `agy_cli` read_file）触发 100MB 阈值截断，
+/// 同时仍保留 OOM 防线，可通过 `ABV_MAX_BODY_SIZE` 环境变量按需覆盖。
+pub const DEFAULT_MAX_BODY_SIZE: usize = 256 * 1024 * 1024;
+
+/// 解析服务端允许的最大请求体大小（字节），最低保护下限 1 MB
+pub fn resolve_max_body_size() -> usize {
+    std::env::var("ABV_MAX_BODY_SIZE")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|v| *v >= 1024 * 1024)
+        .unwrap_or(DEFAULT_MAX_BODY_SIZE)
+}
+
 #[derive(Clone)]
 pub struct AxumServer {
     cancel_token: tokio_util::sync::CancellationToken,
@@ -444,6 +464,7 @@ pub struct AxumServer {
     #[allow(dead_code)] // 预留给 cloudflared 运行状态查询与后续控制
     pub cloudflared_state: Arc<crate::commands::cloudflared::CloudflaredState>,
     pub is_running: Arc<RwLock<bool>>,
+    pub host: String,
     pub port: u16,
     pub token_manager: Arc<TokenManager>, // [NEW] 暴露出 TokenManager 供反代服务复用
     pub proxy_pool_state: Arc<tokio::sync::RwLock<crate::proxy::config::ProxyPoolConfig>>, // [NEW] 代理池配置状态
@@ -548,15 +569,12 @@ impl AxumServer {
     ) -> Result<(Self, tokio::task::JoinHandle<()>), String> {
         let custom_mapping_state = Arc::new(tokio::sync::RwLock::new(custom_mapping));
         let proxy_state = Arc::new(tokio::sync::RwLock::new(upstream_proxy.clone()));
-        let proxy_pool_state = Arc::new(tokio::sync::RwLock::new(proxy_pool_config));
         let proxy_pool_manager =
-            crate::proxy::proxy_pool::init_global_proxy_pool(proxy_pool_state.clone());
+            crate::proxy::proxy_pool::init_or_update_global_proxy_pool(proxy_pool_config).await;
+        let proxy_pool_state = proxy_pool_manager.config_state();
 
         // Start health check loop
         proxy_pool_manager.clone().start_health_check_loop();
-
-        // 启动 TokenManager 后台维护（主动预刷新与限流自动清理）
-        token_manager.start_auto_cleanup().await;
 
         let security_state = Arc::new(RwLock::new(security_config));
         let experimental_state = Arc::new(RwLock::new(experimental_config));
@@ -582,9 +600,6 @@ impl AxumServer {
             token_manager: token_manager.clone(),
             custom_mapping: custom_mapping_state.clone(),
             request_timeout,
-            thought_signature_map: Arc::new(tokio::sync::Mutex::new(
-                std::collections::HashMap::new(),
-            )),
             upstream_proxy: proxy_state.clone(),
             upstream: {
                 let u = Arc::new(crate::proxy::upstream::client::UpstreamClient::new(
@@ -634,6 +649,7 @@ impl AxumServer {
             .route("/props", get(handlers::openai::handle_props))
             .route("/v1/props", get(handlers::openai::handle_props))
             // OpenAI Protocol (Chat & Universal Models)
+            .route("/v1/quota", get(handlers::quota::handle_get_quota))
             .route("/v1/models", get(handlers::openai::handle_list_models))
             .route(
                 "/v1/models/:model",
@@ -756,7 +772,7 @@ impl AxumServer {
 
         // 2. 构建管理 API (强制鉴权)
         let admin_routes = Router::new()
-            .route("/health", get(health_check_handler))
+            .route("/health", get(admin_health_check_handler))
             .route(
                 "/accounts",
                 get(admin_list_accounts).post(admin_add_account),
@@ -955,6 +971,7 @@ impl AxumServer {
             .route("/debug/logs", get(admin_get_debug_console_logs))
             .route("/debug/logs/clear", post(admin_clear_debug_console_logs))
             .route("/stats/token/clear", post(admin_clear_token_stats))
+            .route("/stats/token/minute", get(admin_get_token_stats_minute))
             .route("/stats/token/hourly", get(admin_get_token_stats_hourly))
             .route("/stats/token/daily", get(admin_get_token_stats_daily))
             .route("/stats/token/weekly", get(admin_get_token_stats_weekly))
@@ -965,12 +982,20 @@ impl AxumServer {
             .route("/stats/token/summary", get(admin_get_token_stats_summary))
             .route("/stats/token/by-model", get(admin_get_token_stats_by_model))
             .route(
+                "/stats/token/model-trend/minute",
+                get(admin_get_token_stats_model_trend_minute),
+            )
+            .route(
                 "/stats/token/model-trend/hourly",
                 get(admin_get_token_stats_model_trend_hourly),
             )
             .route(
                 "/stats/token/model-trend/daily",
                 get(admin_get_token_stats_model_trend_daily),
+            )
+            .route(
+                "/stats/token/account-trend/minute",
+                get(admin_get_token_stats_account_trend_minute),
             )
             .route(
                 "/stats/token/account-trend/hourly",
@@ -992,6 +1017,10 @@ impl AxumServer {
             .route(
                 "/accounts/:accountId/clear-forbidden",
                 post(admin_clear_account_forbidden),
+            )
+            .route(
+                "/accounts/:accountId/remove-forbidden-model",
+                post(admin_remove_account_forbidden_model),
             )
             .route("/accounts/warmup", post(admin_warm_up_all_accounts))
             .route("/accounts/:accountId/warmup", post(admin_warm_up_account))
@@ -1050,10 +1079,6 @@ impl AxumServer {
                 get(admin_is_auto_launch_enabled),
             )
             .route("/system/autostart/toggle", post(admin_toggle_auto_launch))
-            .route(
-                "/system/http-api/settings",
-                get(admin_get_http_api_settings).post(admin_save_http_api_settings),
-            )
             .route("/system/antigravity/path", get(admin_get_antigravity_path))
             .route("/system/antigravity/args", get(admin_get_antigravity_args))
             .route("/system/cache/clear", post(admin_clear_antigravity_cache))
@@ -1062,6 +1087,8 @@ impl AxumServer {
                 get(admin_get_antigravity_cache_paths),
             )
             .route("/system/logs/clear-cache", post(admin_clear_log_cache))
+            .route("/system/memory", get(admin_get_system_memory))
+            .route("/system/memory/trim", post(admin_trim_system_memory))
             // Security / IP Monitoring
             .route("/security/logs", get(admin_get_ip_access_logs))
             .route("/security/logs/clear", post(admin_clear_ip_access_logs))
@@ -1108,18 +1135,19 @@ impl AxumServer {
             )
             // OAuth (Web) - Admin 接口
             .route("/auth/url", get(admin_prepare_oauth_url_web))
-            // 应用管理特定鉴权层 (强制校验)
+            // 应用管理特定鉴权层与 IP 黑白名单层 (洋葱模型外层先经过 ip_filter)
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 admin_auth_middleware,
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                ip_filter_middleware,
             ));
 
         // 3. 整合并应用全局层
-        // 从环境变量读取 body 大小限制，默认 50MB
-        let max_body_size: usize = std::env::var("ABV_MAX_BODY_SIZE")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(100 * 1024 * 1024); // 默认 100MB
+        // 从环境变量读取 body 大小限制，默认 256MB
+        let max_body_size = resolve_max_body_size();
         tracing::info!("请求体大小限制: {} MB", max_body_size / 1024 / 1024);
 
         let app = Router::new()
@@ -1182,6 +1210,7 @@ impl AxumServer {
             debug_logging: debug_logging_state.clone(),
             cloudflared_state,
             is_running: is_running_state,
+            host,
             port,
             token_manager: token_manager.clone(),
             proxy_pool_state,
@@ -1269,7 +1298,14 @@ impl AxumServer {
     /// 停止服务器
     pub fn stop(&self) {
         self.cancel_token.cancel();
+        self.proxy_pool_manager.stop_health_check_loop();
         tracing::info!("Axum server 停止信号已发送");
+    }
+
+    /// 仅停止当前监听任务，保留共享的全局代理池健康检查后台任务
+    pub fn stop_listener_only(&self) {
+        self.cancel_token.cancel();
+        tracing::info!("Axum server 监听已停止（保留全局代理池健康检查循环）");
     }
 
     /// 检查服务器是否已被停止
@@ -1421,13 +1457,240 @@ fn bind_tcp_listener(host: &str, port: u16) -> Result<tokio::net::TcpListener, S
 
 // ===== API 处理器 (旧代码已移除，由 src/proxy/handlers/* 接管) =====
 
-/// 健康检查处理器
-async fn health_check_handler() -> Response {
+#[derive(Debug, Default, Deserialize)]
+struct HealthQuery {
+    deep: Option<String>,
+}
+
+impl HealthQuery {
+    fn is_deep(&self) -> bool {
+        self.deep
+            .as_deref()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DeepHealthSnapshot {
+    running: bool,
+    locks: bool,
+    db: bool,
+}
+
+impl DeepHealthSnapshot {
+    fn ready(self) -> bool {
+        self.running && self.locks && self.db
+    }
+}
+
+const DEEP_HEALTH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+
+static DEEP_HEALTH_CACHE: once_cell::sync::Lazy<
+    std::sync::Mutex<Option<(std::time::Instant, DeepHealthSnapshot)>>,
+> = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(None));
+
+static DEEP_HEALTH_REFRESH_GATE: once_cell::sync::Lazy<tokio::sync::Mutex<()>> =
+    once_cell::sync::Lazy::new(|| tokio::sync::Mutex::new(()));
+
+static DEEP_DB_PING_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn shallow_health_response() -> Response {
     Json(serde_json::json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION")
     }))
     .into_response()
+}
+
+fn stopped_shallow_health_response() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({
+            "status": "stopped",
+            "proxy_running": false,
+            "admin_only": true,
+            "version": env!("CARGO_PKG_VERSION")
+        })),
+    )
+        .into_response()
+}
+
+async fn is_proxy_forwarding_running(state: &AppState) -> bool {
+    tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        state.is_running.read(),
+    )
+    .await
+    .map(|guard| *guard)
+    .unwrap_or(false)
+}
+
+async fn is_deep_health_allowed(
+    state: &AppState,
+    peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: &axum::http::HeaderMap,
+    is_admin_route: bool,
+) -> bool {
+    let addr = peer.map(|axum::extract::Extension(axum::extract::ConnectInfo(addr))| addr);
+    if crate::proxy::middleware::ip_filter::is_unproxied_direct_loopback_parts(addr, headers) {
+        return true;
+    }
+    if is_admin_route {
+        if let Ok(security) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), state.security.read()).await
+        {
+            return crate::proxy::middleware::auth::is_admin_headers_authorized(&security, headers);
+        }
+    }
+    false
+}
+
+async fn evaluate_deep_health(state: &AppState) -> DeepHealthSnapshot {
+    if let Ok(cache) = DEEP_HEALTH_CACHE.lock() {
+        if let Some((captured_at, snapshot)) = *cache {
+            if captured_at.elapsed() < DEEP_HEALTH_CACHE_TTL {
+                return snapshot;
+            }
+        }
+    }
+
+    // Single-flight refresh gate: coalesce concurrent probes so Probe B waits for Probe A's
+    // fresh snapshot instead of tripping a spurious 503 or poisoning DEEP_HEALTH_CACHE.
+    let Ok(_refresh_guard) = tokio::time::timeout(
+        std::time::Duration::from_millis(1200),
+        DEEP_HEALTH_REFRESH_GATE.lock(),
+    )
+    .await
+    else {
+        return DeepHealthSnapshot {
+            running: false,
+            locks: false,
+            db: false,
+        };
+    };
+
+    // Double-check cache after acquiring the single-flight gate.
+    if let Ok(cache) = DEEP_HEALTH_CACHE.lock() {
+        if let Some((captured_at, snapshot)) = *cache {
+            if captured_at.elapsed() < DEEP_HEALTH_CACHE_TTL {
+                return snapshot;
+            }
+        }
+    }
+
+    let running = is_proxy_forwarding_running(state).await;
+
+    let async_locks_ok = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+        let _mapping = state.custom_mapping.read().await;
+        let _security = state.security.read().await;
+        let _pref = state.token_manager.get_preferred_account().await;
+    })
+    .await
+    .is_ok();
+    let catalog_locks_ok = crate::models::official_model::OfficialModelCatalog::try_health_check();
+    let locks = async_locks_ok && catalog_locks_ok;
+
+    // Single-flight DB ping: never pile up blocking threads if a prior SQLite probe timed out.
+    let (db, db_probe_executed) = if DEEP_DB_PING_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_ok()
+    {
+        struct InFlightReset;
+        impl Drop for InFlightReset {
+            fn drop(&mut self) {
+                DEEP_DB_PING_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        // Construct guard before spawn_blocking so even a dropped/cancelled task clears the flag.
+        let reset = InFlightReset;
+        let ok = tokio::time::timeout(
+            std::time::Duration::from_millis(1000),
+            tokio::task::spawn_blocking(move || {
+                let _reset = reset;
+                crate::modules::proxy_db::ping().is_ok()
+            }),
+        )
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        .unwrap_or(false);
+        (ok, true)
+    } else {
+        // A prior timed-out blocking ping is still stuck; report degraded without caching.
+        (false, false)
+    };
+
+    let snapshot = DeepHealthSnapshot { running, locks, db };
+    if db_probe_executed {
+        if let Ok(mut cache) = DEEP_HEALTH_CACHE.lock() {
+            *cache = Some((std::time::Instant::now(), snapshot));
+        }
+    }
+    snapshot
+}
+
+async fn handle_health_check(
+    state: AppState,
+    peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: axum::http::HeaderMap,
+    query: Option<Query<HealthQuery>>,
+    is_admin_route: bool,
+) -> Response {
+    let want_deep = query.as_ref().is_some_and(|Query(q)| q.is_deep());
+    if !want_deep || !is_deep_health_allowed(&state, peer, &headers, is_admin_route).await {
+        if !is_admin_route && !is_proxy_forwarding_running(&state).await {
+            return stopped_shallow_health_response();
+        }
+        return shallow_health_response();
+    }
+
+    let snapshot = evaluate_deep_health(&state).await;
+    let ready = snapshot.ready();
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(serde_json::json!({
+            "status": if ready { "ok" } else { "degraded" },
+            "version": env!("CARGO_PKG_VERSION"),
+            "ready": ready,
+            "checks": {
+                "running": snapshot.running,
+                "locks": snapshot.locks,
+                "db": snapshot.db
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// 公开健康检查处理器（`/health`、`/healthz`；默认浅探针，直连 loopback 可选 `?deep=1`）
+async fn health_check_handler(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: axum::http::HeaderMap,
+    query: Option<Query<HealthQuery>>,
+) -> Response {
+    handle_health_check(state, peer, headers, query, false).await
+}
+
+/// 管理端健康检查处理器（`/api/health`；直连 loopback 或合法管理员凭据支持 `?deep=1`）
+async fn admin_health_check_handler(
+    State(state): State<AppState>,
+    peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: axum::http::HeaderMap,
+    query: Option<Query<HealthQuery>>,
+) -> Response {
+    handle_health_check(state, peer, headers, query, true).await
 }
 
 /// 静默成功处理器 (用于拦截遥测日志等)
@@ -1501,6 +1764,9 @@ async fn admin_list_accounts(
                 email: acc.email,
                 name: acc.name,
                 priority: acc.priority,
+                model_priorities: acc.model_priorities,
+                custom_label: acc.custom_label,
+                model_access: acc.model_access,
                 is_current,
                 disabled: acc.disabled,
                 disabled_reason: acc.disabled_reason,
@@ -1613,6 +1879,9 @@ async fn admin_get_current_account(
                 email: acc.email,
                 name: acc.name,
                 priority: acc.priority,
+                model_priorities: acc.model_priorities,
+                custom_label: acc.custom_label,
+                model_access: acc.model_access,
                 is_current: true,
                 disabled: acc.disabled,
                 disabled_reason: acc.disabled_reason,
@@ -1650,15 +1919,23 @@ async fn admin_get_current_account(
 #[serde(rename_all = "camelCase")]
 struct AddAccountRequest {
     refresh_token: String,
+    #[serde(default, alias = "proxy_id")]
+    proxy_id: Option<String>,
+    #[serde(default, alias = "strict_proxy")]
+    strict_proxy: bool,
 }
 
 async fn admin_add_account(
     State(state): State<AppState>,
     Json(payload): Json<AddAccountRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let proxy_options = crate::proxy::proxy_pool::AddAccountProxyOptions {
+        proxy_id: payload.proxy_id,
+        strict_proxy: payload.strict_proxy,
+    };
     let account = state
         .account_service
-        .add_account(&payload.refresh_token)
+        .add_account_with_options(&payload.refresh_token, proxy_options)
         .await
         .map_err(|e| {
             (
@@ -1821,16 +2098,24 @@ struct AdminOAuthRequest {
         alias = "oauthClientKey"
     )]
     oauth_client_key: Option<String>,
+    #[serde(default, alias = "proxyId", alias = "proxy_id")]
+    proxy_id: Option<String>,
+    #[serde(default, alias = "strictProxy", alias = "strict_proxy")]
+    strict_proxy: bool,
 }
 
 async fn admin_prepare_oauth_url(
     State(state): State<AppState>,
     body: Option<Json<AdminOAuthRequest>>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    let client_key = body.and_then(|b| b.0.oauth_client_key);
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let proxy_options = crate::proxy::proxy_pool::AddAccountProxyOptions {
+        proxy_id: req.proxy_id,
+        strict_proxy: req.strict_proxy,
+    };
     let url = state
         .account_service
-        .prepare_oauth_url(client_key)
+        .prepare_oauth_url_with_options(req.oauth_client_key, proxy_options)
         .await
         .map_err(|e| {
             (
@@ -1845,10 +2130,14 @@ async fn admin_start_oauth_login(
     State(state): State<AppState>,
     body: Option<Json<AdminOAuthRequest>>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    let client_key = body.and_then(|b| b.0.oauth_client_key);
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let proxy_options = crate::proxy::proxy_pool::AddAccountProxyOptions {
+        proxy_id: req.proxy_id,
+        strict_proxy: req.strict_proxy,
+    };
     let account = state
         .account_service
-        .start_oauth_login(client_key)
+        .start_oauth_login_with_options(req.oauth_client_key, proxy_options)
         .await
         .map_err(|e| {
             (
@@ -1898,15 +2187,27 @@ async fn admin_cancel_oauth_login(
 struct SubmitCodeRequest {
     code: String,
     state: Option<String>,
+    #[serde(default, alias = "proxyId", alias = "proxy_id")]
+    proxy_id: Option<String>,
+    #[serde(default, alias = "strictProxy", alias = "strict_proxy")]
+    strict_proxy: Option<bool>,
 }
 
 async fn admin_submit_oauth_code(
     State(state): State<AppState>,
     Json(payload): Json<SubmitCodeRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let override_opts = if payload.proxy_id.is_some() || payload.strict_proxy.is_some() {
+        Some(crate::proxy::proxy_pool::AddAccountProxyOptions {
+            proxy_id: payload.proxy_id,
+            strict_proxy: payload.strict_proxy.unwrap_or(false),
+        })
+    } else {
+        None
+    };
     let account = state
         .account_service
-        .submit_oauth_code(payload.code, payload.state)
+        .submit_oauth_code_with_options(payload.code, payload.state, override_opts)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })))?;
 
@@ -1997,7 +2298,7 @@ struct LogsRequest {
     offset: usize,
     #[serde(default)]
     filter: String,
-    #[serde(default)]
+    #[serde(default, alias = "errors_only")]
     errors_only: bool,
 }
 
@@ -2064,6 +2365,16 @@ async fn admin_save_config(
     let new_config =
         config::save_app_config_versioned(&payload.config).map_err(config_http_error)?;
 
+    crate::modules::logger::set_internal_error_log_budget_bytes(
+        new_config.proxy.internal_error_log_retention.budget_bytes(),
+    );
+    if let Ok(Err(e)) =
+        tokio::task::spawn_blocking(crate::modules::logger::apply_internal_error_log_retention)
+            .await
+    {
+        tracing::warn!("Failed to apply internal error log retention: {}", e);
+    }
+
     // 2. 热更新内存状态
     // 这里我们直接复用内部组件的 update 方法
     // 注意：AppState 本身持有各个组件的 Arc<RwLock> 或直接持有引用
@@ -2083,6 +2394,10 @@ async fn admin_save_config(
         let mut only_raw = state.only_raw_quota_models.write().await;
         *only_raw = new_config.proxy.only_raw_quota_models;
     }
+
+    // 提前同步上传/传输配置（含 connect_secs 与 http2_keepalive_enabled），
+    // 确保下方 rebuild_default_client / clear_client_cache 立即读取最新快照
+    crate::proxy::update_upload_timeout_config(new_config.proxy.upload_timeouts.clone());
 
     // 更新上游代理
     {
@@ -2127,12 +2442,29 @@ async fn admin_save_config(
         .set_user_agent_override(new_config.proxy.user_agent_override.clone())
         .await;
 
-    // 同步 QoS 自动限流进小黑屋机制开关
+    // 同步 QoS 自动限流进小黑屋机制开关、调度策略与熔断配置
     state
         .token_manager
         .set_qos_auto_jail(new_config.proxy.qos_auto_jail);
+    state
+        .token_manager
+        .set_silent_mode(crate::modules::config::is_silent_mode_effective(
+            &new_config,
+        ));
+    state
+        .token_manager
+        .update_sticky_config(new_config.proxy.scheduling.clone())
+        .await;
+    crate::proxy::pipeline::rotation::set_request_429_grace_ms(
+        new_config.proxy.scheduling.resolve_request_429_grace_ms(),
+    );
+    state
+        .token_manager
+        .update_circuit_breaker_config(new_config.circuit_breaker.clone())
+        .await;
 
-    // 同步健康检查日志捕获开关
+    // 同步监控开关与健康检查日志捕获开关
+    state.monitor.set_enabled(new_config.proxy.enable_logging);
     state
         .monitor
         .set_capture_health_logs(new_config.proxy.capture_health_logs);
@@ -2141,6 +2473,7 @@ async fn admin_save_config(
     crate::modules::hub_version::update_hub_fingerprint(
         new_config.proxy.hub_version.as_deref(),
         new_config.proxy.hub_cl.as_deref(),
+        new_config.proxy.hub_platform.as_deref(),
     );
 
     // 同步全局内存配置（热更新思考预算、系统提示词、图像思考模式与审计策略）
@@ -2152,7 +2485,6 @@ async fn admin_save_config(
     crate::proxy::update_image_thinking_mode(new_config.proxy.image_thinking_mode.clone());
     crate::proxy::update_multimodal_config(new_config.proxy.multimodal.clone());
     crate::proxy::update_stream_timeout_config(new_config.proxy.stream_timeouts.clone());
-    crate::proxy::update_upload_timeout_config(new_config.proxy.upload_timeouts.clone());
     crate::proxy::config::update_global_audit_config(
         new_config.proxy.experimental.payload_storage_mode.clone(),
         new_config.proxy.experimental.log_retention_days,
@@ -2287,6 +2619,8 @@ async fn admin_start_proxy_service(
         Ok(())
     })
     .map_err(config_http_error)?;
+    state.token_manager.apply_config(&saved).await;
+    state.token_manager.start_auto_cleanup().await;
     *state.is_running.write().await = true;
     logger::log_info("[API] Proxy enabled and auto-start persisted");
     Ok(Json(saved))
@@ -2295,18 +2629,39 @@ async fn admin_start_proxy_service(
 async fn admin_set_proxy_capture_health_logs(
     State(state): State<AppState>,
     Json(payload): Json<serde_json::Value>,
-) -> impl IntoResponse {
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let _publication = config::lock_config_operation().await.map_err(|error| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse { error }),
+        )
+    })?;
     let enabled = payload
         .get("enabled")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+
+    config::update_app_config_if(|cfg| {
+        if cfg.proxy.capture_health_logs != enabled {
+            cfg.proxy.capture_health_logs = enabled;
+            true
+        } else {
+            false
+        }
+    })
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse { error: e }),
+        )
+    })?;
 
     if state.monitor.is_capture_health_logs() != enabled {
         state.monitor.set_capture_health_logs(enabled);
         logger::log_info(&format!("[API] 捕获健康检查日志状态已设置为: {}", enabled));
     }
 
-    StatusCode::OK
+    Ok(StatusCode::OK)
 }
 
 async fn admin_stop_proxy_service(
@@ -2320,6 +2675,7 @@ async fn admin_stop_proxy_service(
         Ok(())
     })
     .map_err(config_http_error)?;
+    state.token_manager.abort_background_tasks().await;
     *state.is_running.write().await = false;
     logger::log_info("[API] Proxy disabled and auto-start persisted");
     Ok(Json(saved))
@@ -2386,6 +2742,7 @@ async fn admin_get_preferred_account(State(state): State<AppState>) -> impl Into
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SetPreferredAccountRequest {
+    #[serde(alias = "account_id")]
     account_id: Option<String>,
 }
 
@@ -2411,11 +2768,32 @@ async fn admin_set_preferred_account(
 async fn admin_set_proxy_monitor_enabled(
     State(state): State<AppState>,
     Json(payload): Json<serde_json::Value>,
-) -> impl IntoResponse {
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let _publication = config::lock_config_operation().await.map_err(|error| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse { error }),
+        )
+    })?;
     let enabled = payload
         .get("enabled")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+
+    config::update_app_config_if(|cfg| {
+        if cfg.proxy.enable_logging != enabled {
+            cfg.proxy.enable_logging = enabled;
+            true
+        } else {
+            false
+        }
+    })
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse { error: e }),
+        )
+    })?;
 
     // [FIX #1269] 只有在状态真正改变时才记录日志并设置，避免重复触发导致的"重启"错觉
     if state.monitor.is_enabled() != enabled {
@@ -2423,7 +2801,7 @@ async fn admin_set_proxy_monitor_enabled(
         logger::log_info(&format!("[API] 监控状态已设置为: {}", enabled));
     }
 
-    StatusCode::OK
+    Ok(StatusCode::OK)
 }
 
 async fn admin_get_proxy_logs_count_filtered(
@@ -2510,8 +2888,53 @@ async fn admin_get_signature_cache_stats() -> impl IntoResponse {
             "profile": crate::proxy::cache_profile(),
             "stats": crate::proxy::signature_cache::signature_cache_stats(),
             "thinking": crate::proxy::thinking_store::thinking_store_stats(),
+            "process": crate::modules::memory_stats::collect_process_memory_stats(),
         })),
     )
+}
+
+async fn admin_get_system_memory(State(state): State<AppState>) -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "process": crate::modules::memory_stats::collect_process_memory_stats(),
+            "allocator": crate::modules::memory_stats::collect_allocator_stats(),
+            "caches": {
+                "profile": crate::proxy::cache_profile(),
+                "signature_cache": crate::proxy::signature_cache::signature_cache_stats(),
+                "thinking_store": crate::proxy::thinking_store::thinking_store_stats(),
+                "session_accounts": state.token_manager.session_accounts_len(),
+                "websocket_tool_calls": crate::proxy::handlers::openai::websocket_tool_call_cache_len(),
+                "session_bumps": crate::proxy::common::session::session_bumps_len(),
+            },
+        })),
+    )
+}
+
+async fn admin_trim_system_memory() -> impl IntoResponse {
+    let res = tokio::task::spawn_blocking(|| {
+        let before = crate::modules::memory_stats::collect_process_memory_stats();
+        let released = crate::modules::memory_stats::trim_process_heap();
+        let after = crate::modules::memory_stats::collect_process_memory_stats();
+        let allocator = crate::modules::memory_stats::collect_allocator_stats();
+        (before, after, released, allocator)
+    })
+    .await;
+    match res {
+        Ok((before, after, released, allocator)) => (
+            StatusCode::OK,
+            Json(json!({
+                "released": released,
+                "before": before,
+                "after": after,
+                "allocator": allocator,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        ),
+    }
 }
 
 async fn admin_clear_signature_cache() -> impl IntoResponse {
@@ -2574,14 +2997,18 @@ async fn admin_get_proxy_log_detail(
     }
 }
 
+fn default_logs_limit() -> usize {
+    20
+}
+
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 struct LogsFilterQuery {
     #[serde(default)]
     filter: String,
-    #[serde(default)]
+    #[serde(default, alias = "errors_only")]
     errors_only: bool,
-    #[serde(default)]
+    #[serde(default = "default_logs_limit")]
     limit: usize,
     #[serde(default)]
     offset: usize,
@@ -2782,9 +3209,29 @@ struct SetDataDirRequest {
     path: String,
 }
 
+fn require_unproxied_loopback(
+    peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    let addr = peer.map(|axum::extract::Extension(axum::extract::ConnectInfo(addr))| addr);
+    if crate::proxy::middleware::ip_filter::is_unproxied_direct_loopback_parts(addr, headers) {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "Host filesystem operation requires direct loopback access".to_string(),
+            }),
+        ))
+    }
+}
+
 async fn admin_set_data_dir(
+    peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: axum::http::HeaderMap,
     Json(payload): Json<SetDataDirRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    require_unproxied_loopback(peer, &headers)?;
     let path = payload.path;
     let new_path = tokio::task::spawn_blocking(move || {
         crate::modules::account::migrate_data_dir(std::path::PathBuf::from(path))
@@ -3010,10 +3457,62 @@ async fn admin_clear_log_cache() -> Result<impl IntoResponse, (StatusCode, Json<
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 struct StatsPeriodQuery {
+    minutes: Option<i64>,
+    #[serde(alias = "step_minutes")]
+    step_minutes: Option<i64>,
     hours: Option<i64>,
     days: Option<i64>,
     weeks: Option<i64>,
+    #[serde(alias = "view_mode")]
     view_mode: Option<String>,
+}
+
+async fn run_blocking_json<T, F>(f: F) -> Result<Json<T>, (StatusCode, Json<ErrorResponse>)>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(Ok(val)) => Ok(Json(val)),
+        Ok(Err(e)) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse { error: e }),
+        )),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                error: e.to_string(),
+            }),
+        )),
+    }
+}
+
+async fn admin_get_token_stats_minute(
+    Query(p): Query<StatsPeriodQuery>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let minutes = p.minutes.unwrap_or(60);
+    let step_minutes = p.step_minutes.unwrap_or(1);
+    run_blocking_json(move || token_stats::get_minute_stats(minutes, step_minutes)).await
+}
+
+async fn admin_get_token_stats_model_trend_minute(
+    Query(p): Query<StatsPeriodQuery>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let minutes = p.minutes.unwrap_or(60);
+    let step_minutes = p.step_minutes.unwrap_or(1);
+    let view_mode = p.view_mode;
+    run_blocking_json(move || {
+        token_stats::get_model_trend_minute(minutes, step_minutes, view_mode.as_deref())
+    })
+    .await
+}
+
+async fn admin_get_token_stats_account_trend_minute(
+    Query(p): Query<StatsPeriodQuery>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let minutes = p.minutes.unwrap_or(60);
+    let step_minutes = p.step_minutes.unwrap_or(1);
+    run_blocking_json(move || token_stats::get_account_trend_minute(minutes, step_minutes)).await
 }
 
 async fn admin_get_token_stats_hourly(
@@ -3197,47 +3696,17 @@ async fn admin_get_token_stats_model_trend_daily(
 }
 
 async fn admin_get_token_stats_account_trend_hourly(
+    Query(p): Query<StatsPeriodQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    let res = tokio::task::spawn_blocking(|| {
-        token_stats::get_account_trend_hourly(24) // Default 24 hours
-    })
-    .await;
-
-    match res {
-        Ok(Ok(stats)) => Ok(Json(stats)),
-        Ok(Err(e)) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse { error: e }),
-        )),
-        Err(e) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: e.to_string(),
-            }),
-        )),
-    }
+    let hours = p.hours.unwrap_or(24);
+    run_blocking_json(move || token_stats::get_account_trend_hourly(hours)).await
 }
 
 async fn admin_get_token_stats_account_trend_daily(
+    Query(p): Query<StatsPeriodQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    let res = tokio::task::spawn_blocking(|| {
-        token_stats::get_account_trend_daily(7) // Default 7 days
-    })
-    .await;
-
-    match res {
-        Ok(Ok(stats)) => Ok(Json(stats)),
-        Ok(Err(e)) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse { error: e }),
-        )),
-        Err(e) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: e.to_string(),
-            }),
-        )),
-    }
+    let days = p.days.unwrap_or(7);
+    run_blocking_json(move || token_stats::get_account_trend_daily(days)).await
 }
 
 async fn admin_clear_token_stats() -> impl IntoResponse {
@@ -3370,19 +3839,7 @@ async fn admin_get_hub_fingerprint() -> impl IntoResponse {
 }
 
 async fn admin_check_hub_update() -> impl IntoResponse {
-    let current = crate::constants::OFFICIAL_HUB_VERSION.to_string();
-    let latest = crate::modules::hub_version::fetch_remote_hub_release()
-        .await
-        .map(|release| release.version);
-    let update_available = latest
-        .as_deref()
-        .map_or(false, crate::modules::hub_version::is_update_available);
-
-    Json(crate::commands::proxy::HubUpdateStatus {
-        current,
-        latest,
-        update_available,
-    })
+    Json(crate::commands::proxy::check_hub_update().await)
 }
 
 #[derive(Debug, Deserialize)]
@@ -3391,6 +3848,8 @@ struct DetectHubFingerprintPayload {
     custom_version: Option<String>,
     #[serde(rename = "customCl", alias = "custom_cl")]
     custom_cl: Option<String>,
+    #[serde(rename = "hubPlatform", alias = "hub_platform")]
+    hub_platform: Option<String>,
 }
 
 async fn admin_detect_remote_hub_fingerprint(
@@ -3399,6 +3858,7 @@ async fn admin_detect_remote_hub_fingerprint(
     let fp = crate::modules::hub_version::detect_and_update_hub_fingerprint_with(
         payload.custom_version.as_deref(),
         payload.custom_cl.as_deref(),
+        payload.hub_platform.as_deref(),
         true,
     )
     .await;
@@ -3416,10 +3876,6 @@ async fn admin_get_effective_upload_timeouts() -> impl IntoResponse {
 async fn admin_toggle_auto_launch(Json(_payload): Json<serde_json::Value>) -> impl IntoResponse {
     // Note: Autostart requires tauri::AppHandle.
     StatusCode::NOT_IMPLEMENTED
-}
-
-async fn admin_get_http_api_settings() -> impl IntoResponse {
-    Json(serde_json::json!({ "enabled": true, "port": 8045 }))
 }
 
 // [整合清理] 冗餘導入已移除
@@ -3718,6 +4174,27 @@ async fn admin_clear_account_forbidden(
     Ok(StatusCode::OK)
 }
 
+#[derive(Deserialize)]
+struct RemoveForbiddenModelRequest {
+    #[serde(default)]
+    model: Option<String>,
+}
+
+async fn admin_remove_account_forbidden_model(
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+    Json(payload): Json<RemoveForbiddenModelRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let removed = crate::modules::account::remove_account_forbidden_model(
+        &account_id,
+        payload.model.as_deref(),
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })))?;
+
+    let _ = state.token_manager.reload_account(&account_id).await;
+    Ok(Json(removed))
+}
+
 async fn admin_warm_up_all_accounts() -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)>
 {
     let result = crate::commands::warm_up_all_accounts().await.map_err(|e| {
@@ -3741,18 +4218,6 @@ async fn admin_warm_up_account(
             )
         })?;
     Ok(Json(result))
-}
-
-async fn admin_save_http_api_settings(
-    Json(payload): Json<crate::modules::http_api::HttpApiSettings>,
-) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    crate::modules::http_api::save_settings(&payload).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse { error: e }),
-        )
-    })?;
-    Ok(StatusCode::OK)
 }
 
 // Cloudflared Handlers
@@ -4022,7 +4487,11 @@ async fn admin_delete_device_version(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn admin_open_folder() -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+async fn admin_open_folder(
+    peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: axum::http::HeaderMap,
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    require_unproxied_loopback(peer, &headers)?;
     // Note: In Web mode, this may not actually open a local folder unless the backend handles it.
     // For ABV_Refactor, the backend should use opener to open it on the server (the desktop).
     crate::commands::open_data_folder().await.map_err(|e| {
@@ -4094,8 +4563,11 @@ struct CustomDbRequest {
 
 async fn admin_import_custom_db(
     State(state): State<AppState>,
+    peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    headers: axum::http::HeaderMap,
     Json(payload): Json<CustomDbRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    require_unproxied_loopback(peer, &headers)?;
     // [SECURITY] 禁止目录遍历
     if payload.path.contains("..") {
         return Err((
@@ -4316,70 +4788,125 @@ struct OAuthParams {
     error_description: Option<String>,
 }
 
+/// Renders the OAuth callback failure page. The message may contain untrusted
+/// text (query params, upstream error strings), so it is always HTML-escaped.
+fn oauth_failure_html(message: &str) -> String {
+    format!(
+        r#"<html><body style="font-family:sans-serif;text-align:center;padding:50px;"><h1 style="color:red;">❌ Authorization Failed</h1><p>{}</p></body></html>"#,
+        crate::utils::html::escape_html(message)
+    )
+}
+
+/// Outcome of validating an OAuth callback against the active flow, before any side effect.
+#[derive(Debug, PartialEq, Eq)]
+enum OAuthCallbackPrecheck {
+    /// Matching state with an authorization code: safe to exchange.
+    Proceed { code: String },
+    /// Matching state, but the provider reported an error: the active flow may be cancelled.
+    ProviderError { description: String },
+    /// Matching state without a usable code or error.
+    MissingCode,
+    /// No active flow registered: nothing to verify against, never touch flow state.
+    RejectNoFlow,
+    /// Missing or different state: not our flow, never touch flow state.
+    RejectStateMismatch,
+}
+
+/// Validates the callback against the active flow's `state` first. Only a callback whose
+/// state matches may cancel the flow (provider error) or reach the code exchange, so an
+/// unauthenticated request cannot cancel or inject into a login in progress.
+fn precheck_oauth_callback(
+    active_flow_state: Option<&str>,
+    params: &OAuthParams,
+) -> OAuthCallbackPrecheck {
+    // A flow without a usable (non-blank) state cannot authenticate any callback: treat it
+    // as no flow, so an empty `state=` can never match it and nothing is cancelled.
+    let Some(expected_state) = active_flow_state.filter(|s| !s.trim().is_empty()) else {
+        return OAuthCallbackPrecheck::RejectNoFlow;
+    };
+    match params.state.as_deref() {
+        Some(supplied) if !supplied.trim().is_empty() && supplied == expected_state => {}
+        _ => return OAuthCallbackPrecheck::RejectStateMismatch,
+    }
+    if let Some(err) = params.error.as_ref() {
+        let description = params
+            .error_description
+            .clone()
+            .unwrap_or_else(|| err.clone());
+        return OAuthCallbackPrecheck::ProviderError { description };
+    }
+    match params.code.as_ref() {
+        Some(c) if !c.trim().is_empty() => OAuthCallbackPrecheck::Proceed { code: c.clone() },
+        _ => OAuthCallbackPrecheck::MissingCode,
+    }
+}
+
 async fn handle_oauth_callback(
     Query(params): Query<OAuthParams>,
-    headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Result<Html<String>, StatusCode> {
-    if let Some(err) = params.error {
-        let desc = params.error_description.unwrap_or_else(|| err.clone());
-        error!("OAuth callback received error from provider: {}", desc);
-        crate::modules::oauth_server::cancel_oauth_flow();
-        return Ok(Html(format!(
-            r#"<html><body style="font-family:sans-serif;text-align:center;padding:50px;"><h1 style="color:red;">❌ Authorization Failed</h1><p>Provider returned error: {}</p></body></html>"#,
-            desc
+    // A legitimate callback always belongs to a flow registered by the desktop or
+    // the web login entry point (both store `state` in the shared flow registry).
+    // Validate against it before any side effect (cancel / code exchange), which
+    // prevents login CSRF, account injection and unauthenticated flow cancellation.
+    let flow_context = crate::modules::oauth_server::get_active_oauth_flow_full_context();
+    let code =
+        match precheck_oauth_callback(flow_context.as_ref().map(|c| c.state.as_str()), &params) {
+            OAuthCallbackPrecheck::Proceed { code } => code,
+            OAuthCallbackPrecheck::ProviderError { description } => {
+                error!(
+                    "OAuth callback received error from provider: {}",
+                    description
+                );
+                crate::modules::oauth_server::cancel_oauth_flow();
+                return Ok(Html(oauth_failure_html(&format!(
+                    "Provider returned error: {}",
+                    description
+                ))));
+            }
+            OAuthCallbackPrecheck::MissingCode => {
+                return Ok(Html(oauth_failure_html(
+                    "Missing authorization code in callback.",
+                )));
+            }
+            OAuthCallbackPrecheck::RejectNoFlow => {
+                error!("OAuth callback received without an active OAuth flow, ignoring");
+                return Ok(Html(oauth_failure_html(
+                    "No active OAuth login flow. Please start the login again from the app.",
+                )));
+            }
+            OAuthCallbackPrecheck::RejectStateMismatch => {
+                error!("OAuth callback state mismatch (CSRF protection)");
+                return Ok(Html(oauth_failure_html(
+                    "Error: OAuth state mismatch (CSRF protection)",
+                )));
+            }
+        };
+    let Some(flow_ctx) = flow_context else {
+        return Ok(Html(oauth_failure_html(
+            "No active OAuth login flow. Please start the login again from the app.",
         )));
-    }
-
-    let code = match params.code {
-        Some(c) if !c.trim().is_empty() => c,
-        _ => {
-            return Ok(Html(
-                r#"<html><body style="font-family:sans-serif;text-align:center;padding:50px;"><h1 style="color:red;">❌ Authorization Failed</h1><p>Missing authorization code in callback.</p></body></html>"#
-                    .to_string(),
-            ));
-        }
     };
 
-    let port = state.security.read().await.port;
-    let host = headers.get("host").and_then(|h| h.to_str().ok());
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|h| h.to_str().ok());
-
-    let (redirect_uri, preferred_client_key) = if let Some((
-        flow_redirect_uri,
-        expected_state,
-        flow_client_key,
-    )) =
-        crate::modules::oauth_server::get_active_oauth_flow_context()
-    {
-        if params.state.as_deref() != Some(&expected_state) {
-            error!("OAuth callback state mismatch (CSRF protection)");
-            return Ok(Html(
-                r#"<html><body style="font-family:sans-serif;text-align:center;padding:50px;"><h1 style="color:red;">❌ Authorization Failed</h1><p>Error: OAuth state mismatch (CSRF protection)</p></body></html>"#
-                    .to_string(),
-            ));
-        }
-        (flow_redirect_uri, Some(flow_client_key))
-    } else {
-        (get_oauth_redirect_uri(port, host, proto, None), None)
-    };
-
-    match crate::modules::oauth::exchange_code_with_client(
+    match crate::modules::oauth::exchange_code_with_options(
         &code,
-        &redirect_uri,
-        preferred_client_key.as_deref(),
+        &flow_ctx.redirect_uri,
+        Some(&flow_ctx.client_key),
+        Some(&flow_ctx.proxy_options),
     )
     .await
     {
         Ok(token_resp) => {
-            if let Err(e) = state.account_service.process_oauth_token(token_resp).await {
+            if let Err(e) = state
+                .account_service
+                .process_oauth_token_with_options(token_resp, flow_ctx.proxy_options)
+                .await
+            {
                 error!("Failed to save account in OAuth callback: {}", e);
-                return Ok(Html(format!(
-                    r#"<html><body><h1>Authorization Failed</h1><p>Failed to save account: {}</p></body></html>"#,
+                return Ok(Html(oauth_failure_html(&format!(
+                    "Failed to save account: {}",
                     e
-                )));
+                ))));
             }
 
             crate::modules::oauth_server::cancel_oauth_flow();
@@ -4389,72 +4916,56 @@ async fn handle_oauth_callback(
             }
 
             // Success HTML
-            Ok(Html(format!(
+            Ok(Html(
                 r#"
                 <!DOCTYPE html>
                 <html>
                 <head>
                     <title>Authorization Successful</title>
                     <style>
-                        body {{ font-family: system-ui, -apple-system, sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; margin: 0; background-color: #f9fafb; padding: 20px; box-sizing: border-box; }}
-                        .card {{ background: white; padding: 2rem; border-radius: 1.5rem; box-shadow: 0 10px 25px -5px rgb(0 0 0 / 0.1); text-align: center; max-width: 500px; width: 100%; }}
-                        .icon {{ font-size: 3rem; margin-bottom: 1rem; }}
-                        h1 {{ color: #059669; margin: 0 0 1rem 0; font-size: 1.5rem; }}
-                        p {{ color: #4b5563; line-height: 1.5; margin-bottom: 1.5rem; }}
-                        .fallback-box {{ background-color: #f3f4f6; padding: 1.25rem; border-radius: 1rem; border: 1px dashed #d1d5db; text-align: left; margin-top: 1.5rem; }}
-                        .fallback-title {{ font-weight: 600; font-size: 0.875rem; color: #1f2937; margin-bottom: 0.5rem; display: block; }}
-                        .fallback-text {{ font-size: 0.75rem; color: #6b7280; margin-bottom: 1rem; display: block; }}
-                        .copy-btn {{ width: 100%; padding: 0.75rem; background-color: #3b82f6; color: white; border: none; border-radius: 0.75rem; font-weight: 500; cursor: pointer; transition: background-color 0.2s; }}
-                        .copy-btn:hover {{ background-color: #2563eb; }}
+                        body { font-family: system-ui, -apple-system, sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; margin: 0; background-color: #f9fafb; padding: 20px; box-sizing: border-box; }
+                        .card { background: white; padding: 2rem; border-radius: 1.5rem; box-shadow: 0 10px 25px -5px rgb(0 0 0 / 0.1); text-align: center; max-width: 500px; width: 100%; }
+                        .icon { font-size: 3rem; margin-bottom: 1rem; }
+                        h1 { color: #059669; margin: 0 0 1rem 0; font-size: 1.5rem; }
+                        p { color: #4b5563; line-height: 1.5; margin-bottom: 1.5rem; }
+                        .fallback-box { background-color: #f3f4f6; padding: 1.25rem; border-radius: 1rem; border: 1px dashed #d1d5db; text-align: left; margin-top: 1.5rem; }
+                        .fallback-title { font-weight: 600; font-size: 0.875rem; color: #1f2937; margin-bottom: 0.5rem; display: block; }
+                        .fallback-text { font-size: 0.75rem; color: #4b5563; line-height: 1.5; display: block; }
                     </style>
                 </head>
                 <body>
                     <div class="card">
                         <div class="icon">✅</div>
                         <h1>Authorization Successful</h1>
-                        <p>You can close this window now. The application should refresh automatically.</p>
-                        
+                        <p>Account credentials have been saved. You can close this window and return to Antigravity Manager.</p>
                         <div class="fallback-box">
-                            <span class="fallback-title">💡 Did it not refresh?</span>
-                            <span class="fallback-text">If the application is running in a container or remote environment, you may need to manually copy the link below:</span>
-                            <button onclick="copyUrl()" class="copy-btn" id="copyBtn">Copy Completion Link</button>
+                            <span class="fallback-title">What happens next</span>
+                            <span class="fallback-text">The application tab will sync and close the login dialog automatically within a few seconds. If not, close this tab and click Refresh in the Accounts list.</span>
                         </div>
                     </div>
                     <script>
-                        // 1. Notify opener if exists
-                        if (window.opener) {{
-                            window.opener.postMessage({{
-                                type: 'oauth-success',
-                                message: 'login success'
-                            }}, '*');
-                        }}
-
-                        // 2. Copy URL functionality
-                        function copyUrl() {{
-                            navigator.clipboard.writeText(window.location.href).then(() => {{
-                                const btn = document.getElementById('copyBtn');
-                                const originalText = btn.innerText;
-                                btn.innerText = '✅ Link Copied!';
-                                btn.style.backgroundColor = '#059669';
-                                setTimeout(() => {{
-                                    btn.innerText = originalText;
-                                    btn.style.backgroundColor = '#3b82f6';
-                                }}, 2000);
-                            }});
-                        }}
+                        var payload = { type: 'oauth-success', message: 'login success' };
+                        if (window.opener) {
+                            try { window.opener.postMessage(payload, '*'); } catch (_) {}
+                        }
+                        if ('BroadcastChannel' in window) {
+                            try {
+                                var ch = new BroadcastChannel('abv-oauth-channel');
+                                ch.postMessage(payload);
+                                ch.close();
+                            } catch (_) {}
+                        }
                     </script>
                 </body>
                 </html>
             "#
-            )))
+                .to_string(),
+            ))
         }
         Err(e) => {
             error!("OAuth exchange failed: {}", e);
             crate::modules::oauth_server::cancel_oauth_flow();
-            Ok(Html(format!(
-                r#"<html><body><h1>Authorization Failed</h1><p>Error: {}</p></body></html>"#,
-                e
-            )))
+            Ok(Html(oauth_failure_html(&format!("Error: {}", e))))
         }
     }
 }
@@ -4468,6 +4979,10 @@ struct WebOAuthClientQuery {
         alias = "oauthClientKey"
     )]
     oauth_client_key: Option<String>,
+    #[serde(default, alias = "proxyId", alias = "proxy_id")]
+    proxy_id: Option<String>,
+    #[serde(default, alias = "strictProxy", alias = "strict_proxy")]
+    strict_proxy: bool,
 }
 
 async fn admin_prepare_oauth_url_web(
@@ -4475,17 +4990,32 @@ async fn admin_prepare_oauth_url_web(
     headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    let mut proxy_options = crate::proxy::proxy_pool::AddAccountProxyOptions {
+        proxy_id: client_query.proxy_id,
+        strict_proxy: client_query.strict_proxy,
+    }
+    .normalized();
+    let validated_proxy_id =
+        crate::proxy::proxy_pool::validate_add_account_proxy_options(&proxy_options)
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })))?;
+    proxy_options.proxy_id = validated_proxy_id;
+
     let port = state.security.read().await.port;
-    let host = headers.get("host").and_then(|h| h.to_str().ok());
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get("host"))
+        .and_then(|h| h.to_str().ok());
     let proto = headers
         .get("x-forwarded-proto")
         .and_then(|h| h.to_str().ok());
     let redirect_uri =
         get_oauth_redirect_uri(port, host, proto, client_query.oauth_client_key.as_deref());
 
-    let auth_url = crate::modules::oauth_server::prepare_oauth_flow_manually(
+    let auth_url = crate::modules::oauth_server::prepare_oauth_flow_manually_with_options(
         redirect_uri,
         client_query.oauth_client_key,
+        proxy_options,
     )
     .map_err(|e| {
         (
@@ -4499,19 +5029,43 @@ async fn admin_prepare_oauth_url_web(
     })))
 }
 
+fn is_loopback_host_str(host: &str) -> bool {
+    let h = host.trim().trim_matches(|c| c == '[' || c == ']');
+    h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
+}
+
 fn is_loopback_url(raw_url: &str) -> bool {
     if let Ok(parsed) = url::Url::parse(raw_url.trim()) {
         if let Some(host) = parsed.host_str() {
-            let h = host.trim_matches(|c| c == '[' || c == ']');
-            return h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1";
+            return is_loopback_host_str(host);
         }
     }
     false
 }
 
-fn resolve_oauth_redirect_uri(
+fn parse_request_host(raw_host: Option<&str>) -> Option<(String, Option<u16>)> {
+    let first = raw_host?.split(',').next()?.trim();
+    if first.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(&format!("http://{}", first)).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?.to_string();
+    Some((host, parsed.port()))
+}
+
+fn resolve_oauth_redirect_uri_with_request(
     port: u16,
     public_url_override: Option<&str>,
+    request_host: Option<&str>,
+    request_proto: Option<&str>,
     is_builtin_client: bool,
 ) -> String {
     if let Some(raw_public_url) = public_url_override {
@@ -4521,23 +5075,65 @@ fn resolve_oauth_redirect_uri(
                 return format!("{}/auth/callback", base);
             }
             crate::modules::logger::log_warn(&format!(
-                "Ignored non-loopback ABV_PUBLIC_URL '{}' for built-in Google OAuth client (loopback required); falling back to http://localhost:{}/auth/callback",
+                "Ignored non-loopback ABV_PUBLIC_URL '{}' for built-in Google OAuth client (loopback required); falling back to request host/localhost:{}",
                 base, port
             ));
         }
     }
+
+    if let Some((host_str, explicit_port)) = parse_request_host(request_host) {
+        let scheme = match request_proto
+            .and_then(|p| p.split(',').next())
+            .map(str::trim)
+        {
+            Some(p) if p.eq_ignore_ascii_case("https") => "https",
+            _ => "http",
+        };
+
+        if !is_builtin_client {
+            let authority = match explicit_port {
+                Some(p) => format!("{}:{}", host_str, p),
+                None => host_str,
+            };
+            return format!("{}://{}/auth/callback", scheme, authority);
+        }
+
+        // Built-in Google Desktop OAuth clients only accept loopback hosts, but preserve
+        // both explicit mapped Docker ports (e.g. :18045 -> :8045) and exact loopback hostnames.
+        let target_port = explicit_port.unwrap_or(port);
+        if is_loopback_host_str(&host_str) {
+            return format!("http://{}:{}/auth/callback", host_str, target_port);
+        }
+        return format!("http://localhost:{}/auth/callback", target_port);
+    }
+
     format!("http://localhost:{}/auth/callback", port)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn resolve_oauth_redirect_uri(
+    port: u16,
+    public_url_override: Option<&str>,
+    is_builtin_client: bool,
+) -> String {
+    resolve_oauth_redirect_uri_with_request(
+        port,
+        public_url_override,
+        None,
+        None,
+        is_builtin_client,
+    )
 }
 
 fn get_oauth_redirect_uri(
     port: u16,
-    _host: Option<&str>,
-    _proto: Option<&str>,
+    host: Option<&str>,
+    proto: Option<&str>,
     client_key: Option<&str>,
 ) -> String {
     let public_url = std::env::var("ABV_PUBLIC_URL").ok();
     let is_builtin = crate::modules::oauth::is_builtin_oauth_client(client_key);
-    resolve_oauth_redirect_uri(port, public_url.as_deref(), is_builtin)
+    resolve_oauth_redirect_uri_with_request(port, public_url.as_deref(), host, proto, is_builtin)
 }
 
 // ============================================================================
@@ -4823,7 +5419,7 @@ async fn admin_clear_ip_whitelist() -> Result<impl IntoResponse, (StatusCode, Js
         )
     })?;
     for entry in entries {
-        security_db::remove_from_whitelist(&entry.ip_pattern).map_err(|e| {
+        security_db::remove_from_whitelist(&entry.id).map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorResponse { error: e }),
@@ -5299,6 +5895,7 @@ async fn admin_get_openclaw_config_content(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DroidSyncStatusRequest {
+    #[serde(alias = "proxy_url")]
     proxy_url: String,
 }
 
@@ -5319,6 +5916,7 @@ async fn admin_get_droid_sync_status(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DroidSyncRequest {
+    #[serde(alias = "custom_models")]
     custom_models: Vec<serde_json::Value>,
 }
 
@@ -5327,7 +5925,7 @@ async fn admin_execute_droid_sync(
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     crate::proxy::droid_sync::execute_droid_sync(payload.custom_models)
         .await
-        .map(|count| Json(serde_json::json!({ "added": count })))
+        .map(Json)
         .map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -5507,7 +6105,21 @@ mod image_scheduler_tests {
             let payload =
                 serde_json::to_value(super::to_account_response(&account, &None)).unwrap();
             assert_eq!(payload.get("priority"), Some(&serde_json::json!(priority)));
+            assert!(payload.get("model_priorities").is_none());
         }
+
+        account
+            .model_priorities
+            .insert("gemini-4-argon".to_string(), 5);
+        account.model_priorities.insert("claude".to_string(), 80);
+        let payload = serde_json::to_value(super::to_account_response(&account, &None)).unwrap();
+        assert_eq!(
+            payload.get("model_priorities"),
+            Some(&serde_json::json!({
+                "gemini-4-argon": 5,
+                "claude": 80
+            }))
+        );
     }
 
     #[test]
@@ -5637,6 +6249,56 @@ mod save_update_settings_payload_tests {
             "https://my-domain.example.com/auth/callback"
         );
     }
+
+    #[test]
+    fn test_resolve_oauth_redirect_uri_with_request_docker_and_nas() {
+        use super::resolve_oauth_redirect_uri_with_request;
+
+        // Docker mapped port on 127.0.0.1 keeps exact loopback host + external port
+        assert_eq!(
+            resolve_oauth_redirect_uri_with_request(
+                8045,
+                None,
+                Some("127.0.0.1:18045"),
+                None,
+                true
+            ),
+            "http://127.0.0.1:18045/auth/callback"
+        );
+        // Docker mapped port accessed via NAS LAN IP keeps mapped port while using localhost for built-in client
+        assert_eq!(
+            resolve_oauth_redirect_uri_with_request(
+                8045,
+                None,
+                Some("192.168.1.50:18045"),
+                None,
+                true
+            ),
+            "http://localhost:18045/auth/callback"
+        );
+        // Non-builtin custom OAuth client honors proxy host + scheme
+        assert_eq!(
+            resolve_oauth_redirect_uri_with_request(
+                8045,
+                None,
+                Some("nas.local:18045"),
+                Some("https"),
+                false
+            ),
+            "https://nas.local:18045/auth/callback"
+        );
+        // Rejects malformed Host header injection cleanly
+        assert_eq!(
+            resolve_oauth_redirect_uri_with_request(
+                8045,
+                None,
+                Some("evil.com/path?x=1"),
+                None,
+                false
+            ),
+            "http://localhost:8045/auth/callback"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5685,5 +6347,894 @@ mod admin_test_model_tests {
         .expect("should deserialize without targetAccountId");
         assert_eq!(bare.model, "claude-sonnet-4-5");
         assert_eq!(bare.target_account_id, None);
+    }
+}
+
+#[cfg(test)]
+mod oauth_callback_tests {
+    use super::{oauth_failure_html, precheck_oauth_callback, OAuthCallbackPrecheck, OAuthParams};
+
+    fn params(
+        code: Option<&str>,
+        state: Option<&str>,
+        error: Option<&str>,
+        error_description: Option<&str>,
+    ) -> OAuthParams {
+        OAuthParams {
+            code: code.map(str::to_string),
+            state: state.map(str::to_string),
+            scope: None,
+            error: error.map(str::to_string),
+            error_description: error_description.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn precheck_rejects_when_no_active_flow() {
+        // Neither a code nor a provider error may act without a registered flow.
+        for p in [
+            params(Some("c"), Some("s1"), None, None),
+            params(None, Some("s1"), Some("access_denied"), None),
+            params(None, None, Some("access_denied"), None),
+        ] {
+            assert_eq!(
+                precheck_oauth_callback(None, &p),
+                OAuthCallbackPrecheck::RejectNoFlow
+            );
+        }
+    }
+
+    #[test]
+    fn precheck_provider_error_with_wrong_or_missing_state_is_rejected_not_cancelled() {
+        // Only `ProviderError` makes the handler cancel the flow; these must never produce it.
+        for p in [
+            params(None, Some("other"), Some("access_denied"), None),
+            params(None, None, Some("access_denied"), Some("denied")),
+        ] {
+            assert_eq!(
+                precheck_oauth_callback(Some("s1"), &p),
+                OAuthCallbackPrecheck::RejectStateMismatch
+            );
+        }
+    }
+
+    #[test]
+    fn precheck_rejects_code_with_wrong_or_missing_state() {
+        for p in [
+            params(Some("c"), Some("other"), None, None),
+            params(Some("c"), None, None, None),
+        ] {
+            assert_eq!(
+                precheck_oauth_callback(Some("s1"), &p),
+                OAuthCallbackPrecheck::RejectStateMismatch
+            );
+        }
+    }
+
+    #[test]
+    fn precheck_rejects_empty_active_state_with_empty_callback_state() {
+        // An empty active state must not be matched by an empty `state=`.
+        for active in [Some(""), Some("   ")] {
+            for supplied in [Some(""), Some("   "), None] {
+                let p = params(Some("c"), supplied, None, None);
+                assert_eq!(
+                    precheck_oauth_callback(active, &p),
+                    OAuthCallbackPrecheck::RejectNoFlow,
+                    "active={active:?} supplied={supplied:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn precheck_rejects_valid_active_state_with_empty_callback_state() {
+        for supplied in [Some(""), Some("  ")] {
+            let p = params(Some("c"), supplied, None, None);
+            assert_eq!(
+                precheck_oauth_callback(Some("s1"), &p),
+                OAuthCallbackPrecheck::RejectStateMismatch
+            );
+        }
+    }
+
+    #[test]
+    fn precheck_empty_active_state_with_provider_error_is_rejected_not_cancelled() {
+        // Only `ProviderError` cancels the flow; an empty-state flow must never yield it.
+        for supplied in [Some(""), None] {
+            let p = params(None, supplied, Some("access_denied"), Some("denied"));
+            let out = precheck_oauth_callback(Some(""), &p);
+            assert_eq!(out, OAuthCallbackPrecheck::RejectNoFlow);
+            assert!(!matches!(out, OAuthCallbackPrecheck::ProviderError { .. }));
+        }
+    }
+
+    #[test]
+    fn precheck_matching_state_with_provider_error_cancels() {
+        let p = params(None, Some("s1"), Some("access_denied"), Some("User denied"));
+        assert_eq!(
+            precheck_oauth_callback(Some("s1"), &p),
+            OAuthCallbackPrecheck::ProviderError {
+                description: "User denied".to_string()
+            }
+        );
+        let p = params(None, Some("s1"), Some("access_denied"), None);
+        assert_eq!(
+            precheck_oauth_callback(Some("s1"), &p),
+            OAuthCallbackPrecheck::ProviderError {
+                description: "access_denied".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn precheck_matching_state_with_code_proceeds() {
+        let p = params(Some("4/0Acode"), Some("s1"), None, None);
+        assert_eq!(
+            precheck_oauth_callback(Some("s1"), &p),
+            OAuthCallbackPrecheck::Proceed {
+                code: "4/0Acode".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn precheck_matching_state_without_usable_code_is_missing_code() {
+        for p in [
+            params(None, Some("s1"), None, None),
+            params(Some("  "), Some("s1"), None, None),
+        ] {
+            assert_eq!(
+                precheck_oauth_callback(Some("s1"), &p),
+                OAuthCallbackPrecheck::MissingCode
+            );
+        }
+    }
+
+    #[test]
+    fn failure_html_escapes_script_tag() {
+        let html = oauth_failure_html("<script>alert(1)</script>");
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    }
+
+    #[test]
+    fn failure_html_escapes_attribute_breakout() {
+        let html = oauth_failure_html(r#""><img src=x onerror=alert(1)>"#);
+        assert!(!html.contains("<img"));
+        assert!(html.contains("&quot;&gt;&lt;img src=x onerror=alert(1)&gt;"));
+    }
+
+    #[test]
+    fn failure_html_keeps_plain_message() {
+        let html = oauth_failure_html("Missing authorization code in callback.");
+        assert!(html.contains("<p>Missing authorization code in callback.</p>"));
+        assert!(html.contains("Authorization Failed"));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod admin_parity_tests {
+    use super::{
+        DroidSyncRequest, DroidSyncStatusRequest, LogsFilterQuery, SetPreferredAccountRequest,
+        StatsPeriodQuery,
+    };
+
+    #[test]
+    fn stats_period_query_accepts_camel_and_snake_case_params() {
+        let camel: StatsPeriodQuery = serde_json::from_value(serde_json::json!({
+            "minutes": 60,
+            "stepMinutes": 5,
+            "viewMode": "canonical"
+        }))
+        .unwrap();
+        assert_eq!(camel.minutes, Some(60));
+        assert_eq!(camel.step_minutes, Some(5));
+        assert_eq!(camel.view_mode.as_deref(), Some("canonical"));
+
+        let snake: StatsPeriodQuery = serde_json::from_value(serde_json::json!({
+            "minutes": 1440,
+            "step_minutes": 15,
+            "view_mode": "raw"
+        }))
+        .unwrap();
+        assert_eq!(snake.minutes, Some(1440));
+        assert_eq!(snake.step_minutes, Some(15));
+        assert_eq!(snake.view_mode.as_deref(), Some("raw"));
+    }
+
+    #[test]
+    fn preferred_account_logs_filter_and_droid_requests_accept_defaults_and_aliases() {
+        let camel_pref: SetPreferredAccountRequest =
+            serde_json::from_value(serde_json::json!({ "accountId": "acc-1" })).unwrap();
+        assert_eq!(camel_pref.account_id.as_deref(), Some("acc-1"));
+
+        let snake_pref: SetPreferredAccountRequest =
+            serde_json::from_value(serde_json::json!({ "account_id": "acc-9" })).unwrap();
+        assert_eq!(snake_pref.account_id.as_deref(), Some("acc-9"));
+
+        let query: LogsFilterQuery = serde_json::from_value(serde_json::json!({
+            "errors_only": true,
+            "filter": "api"
+        }))
+        .unwrap();
+        assert_eq!(query.limit, 20);
+        assert!(query.errors_only);
+        assert_eq!(query.filter, "api");
+
+        let droid_status: DroidSyncStatusRequest = serde_json::from_value(serde_json::json!({
+            "proxy_url": "http://127.0.0.1:8045"
+        }))
+        .unwrap();
+        assert_eq!(droid_status.proxy_url, "http://127.0.0.1:8045");
+
+        let droid_sync: DroidSyncRequest = serde_json::from_value(serde_json::json!({
+            "custom_models": [{ "id": "gemini-2.5-pro" }]
+        }))
+        .unwrap();
+        assert_eq!(droid_sync.custom_models.len(), 1);
+    }
+
+    #[test]
+    fn host_fs_admin_guard_allows_only_unproxied_loopback() {
+        use axum::http::{HeaderMap, HeaderValue, StatusCode};
+
+        let loopback_peer = Some(axum::extract::Extension(axum::extract::ConnectInfo(
+            "127.0.0.1:51234".parse().unwrap(),
+        )));
+        let lan_peer = Some(axum::extract::Extension(axum::extract::ConnectInfo(
+            "192.168.1.50:51234".parse().unwrap(),
+        )));
+
+        let empty_headers = HeaderMap::new();
+        assert!(super::require_unproxied_loopback(loopback_peer, &empty_headers).is_ok());
+
+        let mut proxied_headers = HeaderMap::new();
+        proxied_headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        let loopback_peer_proxied = Some(axum::extract::Extension(axum::extract::ConnectInfo(
+            "127.0.0.1:51234".parse().unwrap(),
+        )));
+        assert_eq!(
+            super::require_unproxied_loopback(loopback_peer_proxied, &proxied_headers)
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        assert_eq!(
+            super::require_unproxied_loopback(lan_peer, &empty_headers)
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            super::require_unproxied_loopback(None, &empty_headers)
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    fn build_health_test_state(data_dir: std::path::PathBuf) -> super::AppState {
+        let token_manager = std::sync::Arc::new(crate::proxy::TokenManager::new(data_dir));
+        let monitor = std::sync::Arc::new(crate::proxy::monitor::ProxyMonitor::new(100, None));
+        let mut proxy_cfg = crate::proxy::config::ProxyConfig::default();
+        proxy_cfg.api_key = "sk-test-health-key".to_string();
+        proxy_cfg.admin_password = Some("admin-secret-health".to_string());
+        let proxy_pool_state =
+            std::sync::Arc::new(tokio::sync::RwLock::new(proxy_cfg.proxy_pool.clone()));
+        let proxy_pool_manager = std::sync::Arc::new(
+            crate::proxy::proxy_pool::ProxyPoolManager::new(proxy_pool_state.clone()),
+        );
+        let upstream = std::sync::Arc::new(crate::proxy::upstream::client::UpstreamClient::new(
+            Some(proxy_cfg.upstream_proxy.clone()),
+            Some(proxy_pool_manager.clone()),
+        ));
+        let integration = crate::modules::integration::SystemManager::Headless;
+        super::AppState {
+            token_manager,
+            custom_mapping: std::sync::Arc::new(tokio::sync::RwLock::new(
+                proxy_cfg.custom_mapping.clone(),
+            )),
+            request_timeout: 30,
+            upstream_proxy: std::sync::Arc::new(tokio::sync::RwLock::new(
+                proxy_cfg.upstream_proxy.clone(),
+            )),
+            upstream,
+            monitor,
+            experimental: std::sync::Arc::new(tokio::sync::RwLock::new(
+                proxy_cfg.experimental.clone(),
+            )),
+            debug_logging: std::sync::Arc::new(tokio::sync::RwLock::new(
+                proxy_cfg.debug_logging.clone(),
+            )),
+            switching: std::sync::Arc::new(tokio::sync::RwLock::new(false)),
+            account_service: std::sync::Arc::new(
+                crate::modules::account_service::AccountService::new(integration.clone()),
+            ),
+            integration,
+            security: std::sync::Arc::new(tokio::sync::RwLock::new(
+                crate::proxy::ProxySecurityConfig::from_proxy_config(&proxy_cfg),
+            )),
+            cloudflared_state: std::sync::Arc::new(
+                crate::commands::cloudflared::CloudflaredState::new(),
+            ),
+            is_running: std::sync::Arc::new(tokio::sync::RwLock::new(true)),
+            port: 8045,
+            proxy_pool_state,
+            proxy_pool_manager,
+            only_raw_quota_models: std::sync::Arc::new(tokio::sync::RwLock::new(false)),
+            image_scheduler: super::build_image_scheduler(Vec::new(), 1),
+        }
+    }
+
+    pub(crate) fn build_test_app_state(data_dir: std::path::PathBuf) -> super::AppState {
+        let token_manager = std::sync::Arc::new(crate::proxy::TokenManager::new(data_dir));
+        let monitor = std::sync::Arc::new(crate::proxy::monitor::ProxyMonitor::new(100, None));
+        let proxy_cfg = crate::proxy::config::ProxyConfig::default();
+        let proxy_pool_state =
+            std::sync::Arc::new(tokio::sync::RwLock::new(proxy_cfg.proxy_pool.clone()));
+        let proxy_pool_manager = std::sync::Arc::new(
+            crate::proxy::proxy_pool::ProxyPoolManager::new(proxy_pool_state.clone()),
+        );
+        let upstream = std::sync::Arc::new(crate::proxy::upstream::client::UpstreamClient::new(
+            Some(proxy_cfg.upstream_proxy.clone()),
+            Some(proxy_pool_manager.clone()),
+        ));
+        let integration = crate::modules::integration::SystemManager::Headless;
+        super::AppState {
+            token_manager,
+            custom_mapping: std::sync::Arc::new(tokio::sync::RwLock::new(
+                proxy_cfg.custom_mapping.clone(),
+            )),
+            request_timeout: 30,
+            upstream_proxy: std::sync::Arc::new(tokio::sync::RwLock::new(
+                proxy_cfg.upstream_proxy.clone(),
+            )),
+            upstream,
+            monitor,
+            experimental: std::sync::Arc::new(tokio::sync::RwLock::new(
+                proxy_cfg.experimental.clone(),
+            )),
+            debug_logging: std::sync::Arc::new(tokio::sync::RwLock::new(
+                proxy_cfg.debug_logging.clone(),
+            )),
+            switching: std::sync::Arc::new(tokio::sync::RwLock::new(false)),
+            account_service: std::sync::Arc::new(
+                crate::modules::account_service::AccountService::new(integration.clone()),
+            ),
+            integration,
+            security: std::sync::Arc::new(tokio::sync::RwLock::new(
+                crate::proxy::ProxySecurityConfig::from_proxy_config(&proxy_cfg),
+            )),
+            cloudflared_state: std::sync::Arc::new(
+                crate::commands::cloudflared::CloudflaredState::new(),
+            ),
+            is_running: std::sync::Arc::new(tokio::sync::RwLock::new(true)),
+            port: 8045,
+            proxy_pool_state,
+            proxy_pool_manager,
+            only_raw_quota_models: std::sync::Arc::new(tokio::sync::RwLock::new(false)),
+            image_scheduler: super::build_image_scheduler(Vec::new(), 1),
+        }
+    }
+
+    async fn response_json(
+        resp: axum::response::Response,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("read body");
+        let val = serde_json::from_slice(&bytes).expect("parse json");
+        (status, val)
+    }
+
+    #[tokio::test]
+    async fn health_handler_shallow_and_deep_modes_behave_safely() {
+        use axum::http::{HeaderMap, HeaderValue, StatusCode};
+        use axum::routing::get;
+        use tower::ServiceExt;
+
+        let _config_guard = crate::proxy::config::TEST_CONFIG_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env_guard = crate::modules::account::SHARED_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        struct EnvRestore(Option<String>, std::path::PathBuf);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                if let Some(ref prev) = self.0 {
+                    std::env::set_var("ABV_DATA_DIR", prev);
+                } else {
+                    std::env::remove_var("ABV_DATA_DIR");
+                }
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let prev_env = std::env::var("ABV_DATA_DIR").ok();
+        let temp_dir =
+            std::env::temp_dir().join(format!("ag_health_test_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let _restore = EnvRestore(prev_env, temp_dir.clone());
+        std::env::set_var("ABV_DATA_DIR", &temp_dir);
+
+        let state = build_health_test_state(temp_dir.clone());
+        state.monitor.set_enabled(true);
+        let app = axum::Router::new()
+            .route("/health", get(super::health_check_handler))
+            .route("/api/health", get(super::admin_health_check_handler))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::proxy::middleware::monitor::monitor_middleware,
+            ))
+            .with_state(state.clone());
+
+        // 1. Shallow /health and malformed/unexpected queries always return legacy 200 without 400
+        for uri in ["/health", "/health?foo=bar", "/health?deep=invalid"] {
+            let req = axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let (status, body) = response_json(app.clone().oneshot(req).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "uri={uri}");
+            assert_eq!(body["status"], "ok");
+            assert!(
+                body.get("ready").is_none(),
+                "shallow response must stay backward compatible"
+            );
+        }
+
+        // 2a. Remote unauthenticated /health?deep=1 stays shallow (no DoS / info exposure)
+        let mut req = axum::http::Request::builder()
+            .uri("/health?deep=1")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(
+            "192.168.1.99:50000"
+                .parse::<std::net::SocketAddr>()
+                .unwrap(),
+        ));
+        let (status, body) = response_json(app.clone().oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.get("ready").is_none());
+
+        // 2b. Reverse-proxied loopback (127.0.0.1 + X-Forwarded-For) must ALSO stay shallow
+        let mut req = axum::http::Request::builder()
+            .uri("/health?deep=1")
+            .header("x-forwarded-for", HeaderValue::from_static("203.0.113.10"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(
+            "127.0.0.1:50009".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        let (status, body) = response_json(app.clone().oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.get("ready").is_none(),
+            "proxied loopback request must not trigger public deep health"
+        );
+
+        // 3a. Direct loopback /health?deep=1 and ?deep=true return 200 + ready=true when running
+        for uri in ["/health?deep=1", "/health?deep=true"] {
+            if let Ok(mut c) = super::DEEP_HEALTH_CACHE.lock() {
+                *c = None;
+            }
+            let mut req = axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(axum::extract::ConnectInfo(
+                "127.0.0.1:50001".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+            let (status, body) = response_json(app.clone().oneshot(req).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "uri={uri} body={body}");
+            assert_eq!(body["status"], "ok");
+            assert_eq!(body["ready"], true);
+            assert_eq!(body["checks"]["running"], true);
+            assert_eq!(body["checks"]["locks"], true);
+            assert_eq!(body["checks"]["db"], true);
+        }
+
+        // 3b. Concurrent cold-cache deep health probes coalesce cleanly (no spurious 503/poisoning)
+        if let Ok(mut c) = super::DEEP_HEALTH_CACHE.lock() {
+            *c = None;
+        }
+        let (snap_a, snap_b) = tokio::join!(
+            super::evaluate_deep_health(&state),
+            super::evaluate_deep_health(&state),
+        );
+        assert!(snap_a.ready(), "probe A must succeed: {:?}", snap_a);
+        assert!(
+            snap_b.ready(),
+            "probe B must coalesce cleanly: {:?}",
+            snap_b
+        );
+
+        // 4. Remote authenticated /api/health?deep=1 succeeds with admin_password, and reports 503 when stopped
+        *state.is_running.write().await = false;
+        if let Ok(mut c) = super::DEEP_HEALTH_CACHE.lock() {
+            *c = None;
+        }
+        let mut req = axum::http::Request::builder()
+            .uri("/api/health?deep=1")
+            .header("x-api-key", HeaderValue::from_static("admin-secret-health"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(
+            "198.51.100.5:50002"
+                .parse::<std::net::SocketAddr>()
+                .unwrap(),
+        ));
+        let (status, body) = response_json(app.clone().oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], "degraded");
+        assert_eq!(body["ready"], false);
+        assert_eq!(body["checks"]["running"], false);
+
+        // 4b. Direct loopback /health?deep=1 returning 503 must bypass monitor_middleware (no DB log write)
+        let mut req = axum::http::Request::builder()
+            .uri("/health?deep=1")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(
+            "127.0.0.1:50008".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        let (status, _) = response_json(app.clone().oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            state.monitor.get_logs(10).await.is_empty(),
+            "monitor_middleware must exempt /health and /api/health 503 responses from logging"
+        );
+
+        // 5. Remote /api/health?deep=1 with wrong key falls back to shallow (never triggers deep checks)
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", HeaderValue::from_static("wrong-key"));
+        assert!(
+            !super::is_deep_health_allowed(
+                &state,
+                Some(axum::extract::Extension(axum::extract::ConnectInfo(
+                    "198.51.100.5:50003".parse().unwrap(),
+                ))),
+                &headers,
+                true,
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn shallow_public_health_returns_503_when_stopped_while_admin_shallow_stays_ok() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use tower::ServiceExt;
+
+        let guard = crate::modules::config::TestDataDirGuard::new("stopped_health_shallow");
+        let state = build_health_test_state(guard.dir.clone());
+        state.monitor.set_enabled(true);
+        *state.is_running.write().await = false;
+
+        let app = axum::Router::new()
+            .route("/health", get(super::health_check_handler))
+            .route("/healthz", get(super::health_check_handler))
+            .route("/api/health", get(super::admin_health_check_handler))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::proxy::middleware::monitor::monitor_middleware,
+            ))
+            .with_state(state.clone());
+
+        for uri in ["/health", "/healthz"] {
+            let req = axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let (status, body) = response_json(app.clone().oneshot(req).await.unwrap()).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "uri={uri}");
+            assert_eq!(body["status"], "stopped");
+            assert_eq!(body["proxy_running"], false);
+            assert_eq!(body["admin_only"], true);
+        }
+        assert!(
+            state.monitor.get_logs(10).await.is_empty(),
+            "stopped /health and /healthz 503 probes must not pollute proxy logs"
+        );
+
+        let admin_req = axum::http::Request::builder()
+            .uri("/api/health")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (admin_status, admin_body) =
+            response_json(app.clone().oneshot(admin_req).await.unwrap()).await;
+        assert_eq!(admin_status, StatusCode::OK);
+        assert_eq!(admin_body["status"], "ok");
+
+        *state.is_running.write().await = true;
+        let active_req = axum::http::Request::builder()
+            .uri("/healthz")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (active_status, active_body) =
+            response_json(app.oneshot(active_req).await.unwrap()).await;
+        assert_eq!(active_status, StatusCode::OK);
+        assert_eq!(active_body["status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn review_regressions_config_publication_serializes_dedicated_writes() {
+        use axum::{extract::State, Json};
+        use std::time::Duration;
+        let guard = crate::modules::config::TestDataDirGuard::new("review_config_publish");
+        let state = build_test_app_state(guard.dir.clone());
+        let mut initial = crate::modules::config::load_app_config().unwrap();
+        initial.proxy.proxy_pool.proxies.push(
+            serde_json::from_value(serde_json::json!({
+                "id":"review-proxy", "name":"review", "url":"http://127.0.0.1:9",
+                "enabled":false, "priority":0, "tags":[], "is_healthy":true
+            }))
+            .unwrap(),
+        );
+        let revision = initial.config_revision;
+        let mapping_guard = state.custom_mapping.write().await;
+        let full_state = state.clone();
+        let full = tokio::spawn(async move {
+            super::admin_save_config(
+                State(full_state),
+                Json(super::SaveConfigWrapper { config: initial }),
+            )
+            .await
+            .map(|_| ())
+        });
+        // Hold a real publication boundary after disk commit, then race the dedicated entries.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while crate::modules::config::load_app_config()
+                .unwrap()
+                .config_revision
+                == revision
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let dedicated_state = state.clone();
+        let dedicated = tokio::spawn(async move {
+            let mut mapping = crate::proxy::config::ProxyConfig::default();
+            mapping
+                .custom_mapping
+                .insert("review".into(), "gemini-2.5-flash".into());
+            super::admin_update_model_mapping(
+                State(dedicated_state.clone()),
+                Json(super::UpdateMappingWrapper { config: mapping }),
+            )
+            .await
+            .unwrap();
+            let mut security = crate::proxy::config::SecurityMonitorConfig::default();
+            security.blacklist.enabled = true;
+            super::admin_update_security_config(
+                State(dedicated_state.clone()),
+                Json(super::UpdateSecurityConfigWrapper { config: security }),
+            )
+            .await
+            .unwrap();
+            super::admin_set_proxy_monitor_enabled(
+                State(dedicated_state.clone()),
+                Json(serde_json::json!({"enabled":true})),
+            )
+            .await
+            .unwrap();
+            super::admin_bind_account_proxy(
+                State(dedicated_state.clone()),
+                Json(super::BindAccountProxyRequest {
+                    account_id: "account".into(),
+                    proxy_id: "review-proxy".into(),
+                }),
+            )
+            .await
+            .unwrap();
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!dedicated.is_finished());
+        drop(mapping_guard);
+        tokio::time::timeout(Duration::from_secs(5), full)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), dedicated)
+            .await
+            .unwrap()
+            .unwrap();
+        let disk = crate::modules::config::load_app_config().unwrap();
+        assert_eq!(
+            *state.custom_mapping.read().await,
+            disk.proxy.custom_mapping
+        );
+        assert!(disk.proxy.security_monitor.blacklist.enabled);
+        assert_eq!(
+            serde_json::to_value(&state.security.read().await.security_monitor).unwrap(),
+            serde_json::to_value(&disk.proxy.security_monitor).unwrap()
+        );
+        assert!(state.monitor.is_enabled() && disk.proxy.enable_logging);
+        assert_eq!(
+            state.proxy_pool_manager.get_all_bindings_snapshot(),
+            disk.proxy.proxy_pool.account_bindings
+        );
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            super::admin_unbind_account_proxy(
+                State(state.clone()),
+                Json(super::UnbindAccountProxyRequest {
+                    account_id: "account".into(),
+                }),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(state
+            .proxy_pool_manager
+            .get_all_bindings_snapshot()
+            .is_empty());
+        assert!(crate::modules::config::load_app_config()
+            .unwrap()
+            .proxy
+            .proxy_pool
+            .account_bindings
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn review_regressions_admin_rejects_stale_config_without_runtime_or_disk_changes() {
+        use axum::response::IntoResponse;
+        let guard = crate::modules::config::TestDataDirGuard::new("review_config_cas");
+        let state = build_test_app_state(guard.dir.clone());
+        let first = crate::modules::config::load_app_config().unwrap();
+        assert!(first.config_revision > 0);
+        let mut changed = first.clone();
+        changed
+            .proxy
+            .custom_mapping
+            .insert("review-alias".into(), "claude-opus-5-5".into());
+        let saved_response = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::admin_save_config(
+                axum::extract::State(state.clone()),
+                axum::Json(super::SaveConfigWrapper { config: changed }),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .into_response();
+        let (_, saved_json) = response_json(saved_response).await;
+        let saved: crate::models::AppConfig = serde_json::from_value(saved_json).unwrap();
+        assert!(saved.config_revision > first.config_revision);
+        let disk_path = guard.dir.join("gui_config.json");
+        let before = std::fs::read(&disk_path).unwrap();
+        let mut stale = first;
+        stale.theme = "dark".into();
+        let rejected = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::admin_save_config(
+                axum::extract::State(state.clone()),
+                axum::Json(super::SaveConfigWrapper { config: stale }),
+            ),
+        )
+        .await
+        .unwrap()
+        .err()
+        .expect("stale full snapshot must conflict");
+        assert_eq!(rejected.0, axum::http::StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(&disk_path).unwrap(), before);
+        assert_eq!(
+            state
+                .custom_mapping
+                .read()
+                .await
+                .get("review-alias")
+                .map(String::as_str),
+            Some("claude-opus-5-5")
+        );
+        // The returned revision permits a subsequent edit, until a dedicated mutation advances it.
+        let mut next = saved;
+        next.theme = "dark".into();
+        crate::modules::config::save_app_config_versioned(&next).unwrap();
+        assert!(crate::modules::config::save_app_config_versioned(&next)
+            .unwrap_err()
+            .starts_with("CONFIG_CONFLICT:"));
+        let latest = crate::modules::config::load_app_config().unwrap();
+        crate::modules::config::update_app_config(|cfg| {
+            cfg.language = "zh".into();
+            Ok(())
+        })
+        .unwrap();
+        assert!(crate::modules::config::save_app_config_versioned(&latest).is_err());
+    }
+
+    #[tokio::test]
+    async fn admin_save_config_preserves_preferred_account_and_hot_reloads_scheduling_and_monitor()
+    {
+        let guard = crate::modules::config::TestDataDirGuard::new("admin_save_parity");
+        let state = build_test_app_state(guard.dir.clone());
+
+        // Seed config with a fixed account, then disable it via the dedicated admin endpoint
+        let mut initial = crate::modules::config::load_app_config().unwrap();
+        initial.proxy.preferred_account_id = Some("acc-old".to_string());
+        crate::modules::config::save_app_config(&initial).unwrap();
+
+        super::admin_set_preferred_account(
+            axum::extract::State(state.clone()),
+            axum::Json(SetPreferredAccountRequest { account_id: None }),
+        )
+        .await
+        .expect("clear preferred account");
+        assert_eq!(state.token_manager.get_preferred_account().await, None);
+
+        // Reload the current revision after the dedicated update, then change scheduling,
+        // circuit breaker, and enable_logging=false.
+        let mut updated = crate::modules::config::load_app_config().unwrap();
+        updated.proxy.preferred_account_id = None;
+        updated.proxy.scheduling.mode = crate::proxy::sticky_config::SchedulingMode::Balance;
+        updated.proxy.scheduling.max_wait_seconds = 123;
+        updated.proxy.enable_logging = false;
+        updated.circuit_breaker.enabled = false;
+
+        super::admin_save_config(
+            axum::extract::State(state.clone()),
+            axum::Json(super::SaveConfigWrapper { config: updated }),
+        )
+        .await
+        .expect("admin_save_config");
+
+        // 1. The refreshed snapshot preserves the cleared account on disk and in memory
+        let persisted = crate::modules::config::load_app_config().unwrap();
+        assert_eq!(persisted.proxy.preferred_account_id, None);
+        assert_eq!(state.token_manager.get_preferred_account().await, None);
+
+        // 2. Scheduling, circuit breaker & monitor hot-reloaded immediately in memory
+        let sticky = state.token_manager.get_sticky_config().await;
+        assert_eq!(
+            sticky.mode,
+            crate::proxy::sticky_config::SchedulingMode::Balance
+        );
+        assert_eq!(sticky.max_wait_seconds, 123);
+        assert!(
+            !state
+                .token_manager
+                .get_circuit_breaker_config()
+                .await
+                .enabled
+        );
+        assert!(!state.monitor.is_enabled());
+
+        // 3. Dedicated monitor toggles persist to disk and sync memory
+        super::admin_set_proxy_monitor_enabled(
+            axum::extract::State(state.clone()),
+            axum::Json(serde_json::json!({ "enabled": true })),
+        )
+        .await
+        .expect("enable monitor");
+        assert!(state.monitor.is_enabled());
+        assert!(
+            crate::modules::config::load_app_config()
+                .unwrap()
+                .proxy
+                .enable_logging
+        );
+
+        super::admin_set_proxy_capture_health_logs(
+            axum::extract::State(state.clone()),
+            axum::Json(serde_json::json!({ "enabled": true })),
+        )
+        .await
+        .expect("enable capture_health_logs");
+        assert!(state.monitor.is_capture_health_logs());
+        assert!(
+            crate::modules::config::load_app_config()
+                .unwrap()
+                .proxy
+                .capture_health_logs
+        );
     }
 }

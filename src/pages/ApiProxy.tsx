@@ -1,10 +1,11 @@
-import React, { useState, useEffect, useMemo, useRef, startTransition } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useId, startTransition } from 'react';
 import { useTranslation } from 'react-i18next';
 import { request as invoke } from '../utils/request';
 import { isTauri } from '../utils/env';
 import { useConfigStore } from '../stores/useConfigStore';
 import { copyToClipboard } from '../utils/clipboard';
 import { inferModelGroup } from '../config/modelConfig';
+import { isStrictProxySuccessStatus } from '../utils/httpStatus';
 import {
     getModelFamilyId,
     getTierLabel,
@@ -57,7 +58,9 @@ import PromptRewriteSettings from '../components/settings/PromptRewriteSettings'
 import ImageThinkingMode from '../components/settings/ImageThinkingMode';
 import ThinkingBudget from '../components/settings/ThinkingBudget';
 import MultimodalSettings from '../components/settings/MultimodalSettings';
-import TimeoutSettings from '../components/settings/TimeoutSettings';import AgentSettings from '../components/settings/AgentSettings';
+import TimeoutSettings from '../components/settings/TimeoutSettings';
+import AgentSettings from '../components/settings/AgentSettings';
+import ModelAccountBindingManager from '../components/settings/proxy/ModelAccountBindingManager';
 import { CircuitBreakerConfig } from '../types/config';
 import { RequestDetailModal, ProxyRequestLog } from '../components/proxy/RequestDetailModal';
 
@@ -75,8 +78,8 @@ interface CustomPreset {
     mappings: Record<string, string>;
 }
 
-export const DEFAULT_RECOMMENDED_HUB_UA = 'antigravity/hub/2.33.0 (aidev_client; os_type=windows; arch=amd64; cl=1023160026)';
-export const RECOMMENDED_HUB_VERSION = '2.33.0';
+export const DEFAULT_RECOMMENDED_HUB_UA = 'antigravity/hub/2.34.0 (aidev_client; os_type=windows; arch=amd64; cl=1026637980)';
+export const RECOMMENDED_HUB_VERSION = '2.34.0';
 
 
 interface CollapsibleCardProps {
@@ -101,57 +104,61 @@ function CollapsibleCard({
     allowInteractionWhenDisabled = false,
 }: CollapsibleCardProps) {
     const [isExpanded, setIsExpanded] = useState(defaultExpanded);
+    const panelId = useId();
     const { t } = useTranslation();
 
     return (
         <div className="bg-white dark:bg-base-100 rounded-xl shadow-xs border border-gray-200/80 dark:border-base-200 overflow-hidden transition-all duration-200 hover:shadow-sm">
-            <div
-                className="px-5 py-3.5 flex items-center justify-between cursor-pointer bg-gray-50/70 dark:bg-base-200 hover:bg-gray-100/70 dark:hover:bg-base-300/70 transition-colors"
-                onClick={(e) => {
-                    // Prevent toggle when clicking the switch or right element
-                    if ((e.target as HTMLElement).closest('.no-expand')) return;
-                    setIsExpanded(!isExpanded);
-                }}
-            >
-                <div className="flex items-center gap-3">
-                    <div className="text-gray-500 dark:text-gray-400">
+            <div className="px-5 py-3.5 flex items-center justify-between gap-3 bg-gray-50/70 dark:bg-base-200 hover:bg-gray-100/70 dark:hover:bg-base-300/70 transition-colors">
+                <button
+                    type="button"
+                    aria-expanded={isExpanded}
+                    aria-controls={panelId}
+                    onClick={() => setIsExpanded(!isExpanded)}
+                    className="flex-1 min-w-0 flex items-center gap-3 text-start rounded-lg py-0.5 -mx-1.5 px-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                >
+                    <div className="text-gray-500 dark:text-gray-400 shrink-0" aria-hidden="true">
                         {icon}
                     </div>
-                    <span className="font-semibold text-sm text-gray-900 dark:text-white">
+                    <span className="font-semibold text-sm text-gray-900 dark:text-white truncate">
                         {title}
                     </span>
                     {enabled !== undefined && (
-                        <div className={cn('text-xs px-2.5 py-0.5 rounded-full font-medium border', enabled ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-400 dark:border-emerald-800/60' : 'bg-gray-100 text-gray-600 border-gray-200 dark:bg-base-200 dark:text-gray-400 dark:border-base-300')}>
+                        <div className={cn('text-xs px-2.5 py-0.5 rounded-full font-medium border shrink-0', enabled ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-400 dark:border-emerald-800/60' : 'bg-gray-100 text-gray-600 border-gray-200 dark:bg-base-200 dark:text-gray-400 dark:border-base-300')}>
                             {enabled ? t('common.enabled') : t('common.disabled')}
                         </div>
                     )}
-                </div>
-
-                <div className="flex items-center gap-4 no-expand">
-                    {rightElement}
-
-                    {enabled !== undefined && onToggle && (
-                        <div className="flex items-center" onClick={(e) => e.stopPropagation()}>
-                            <input
-                                type="checkbox"
-                                className="toggle toggle-sm bg-gray-200 dark:bg-base-300 border-gray-300 dark:border-base-300 checked:bg-blue-600 checked:border-blue-600"
-                                checked={enabled}
-                                onChange={(e) => onToggle(e.target.checked)}
-                            />
-                        </div>
-                    )}
-
-                    <button
-                        className={cn('p-1.5 rounded-lg text-gray-500 hover:text-gray-800 hover:bg-gray-200/70 dark:text-gray-400 dark:hover:text-gray-200 dark:hover:bg-base-200 transition-all duration-200', isExpanded ? 'rotate-180' : '')}
+                    <span
+                        className={cn('ms-auto p-1 rounded-lg text-gray-500 dark:text-gray-400 transition-transform duration-200 shrink-0', isExpanded ? 'rotate-180' : '')}
+                        aria-hidden="true"
                     >
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                             <path d="m6 9 6 6 6-6" />
                         </svg>
-                    </button>
-                </div>
+                    </span>
+                </button>
+
+                {(rightElement || (enabled !== undefined && onToggle)) && (
+                    <div className="flex items-center gap-4 shrink-0">
+                        {rightElement}
+
+                        {enabled !== undefined && onToggle && (
+                            <div className="flex items-center">
+                                <input
+                                    type="checkbox"
+                                    aria-label={title}
+                                    className="toggle toggle-sm bg-gray-200 dark:bg-base-300 border-gray-300 dark:border-base-300 checked:bg-blue-600 checked:border-blue-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                                    checked={enabled}
+                                    onChange={(e) => onToggle(e.target.checked)}
+                                />
+                            </div>
+                        )}
+                    </div>
+                )}
             </div>
 
             <div
+                id={panelId}
                 className={`transition-all duration-300 ease-in-out border-t border-gray-200/80 dark:border-base-200 ${isExpanded ? 'max-h-[2000px] opacity-100' : 'max-h-0 opacity-0 overflow-hidden'
                     }`}
             >
@@ -214,7 +221,7 @@ export default function ApiProxy() {
     const [isClearBindingsConfirmOpen, setIsClearBindingsConfirmOpen] = useState(false);
     const [isClearRateLimitsConfirmOpen, setIsClearRateLimitsConfirmOpen] = useState(false);
     // Dynamic Hub Fingerprint from launch detection
-    const [latestHubVersion, setLatestHubVersion] = useState<string>('2.33.0');
+    const [latestHubVersion, setLatestHubVersion] = useState<string>('2.34.0');
     const [latestHubUa, setLatestHubUa] = useState<string>(DEFAULT_RECOMMENDED_HUB_UA);
 
     // User-Agent & Argon Sandbox Tester states
@@ -306,11 +313,27 @@ export default function ApiProxy() {
         loadCustomPresets();
         loadRecentModelStatuses();
         loadHubFingerprintInfo();
-        const interval = setInterval(loadStatus, 3000);
-        const cfInterval = setInterval(loadCfStatus, 5000);
+        const interval = setInterval(() => {
+            if (document.visibilityState === 'visible') {
+                loadStatus();
+            }
+        }, 3000);
+        const cfInterval = setInterval(() => {
+            if (document.visibilityState === 'visible') {
+                loadCfStatus();
+            }
+        }, 5000);
+        const handleVisibilityChange = () => {
+            if (document.visibilityState === 'visible') {
+                loadStatus();
+                loadCfStatus();
+            }
+        };
+        document.addEventListener('visibilitychange', handleVisibilityChange);
         return () => {
             clearInterval(interval);
             clearInterval(cfInterval);
+            document.removeEventListener('visibilitychange', handleVisibilityChange);
         };
     }, []);
 
@@ -319,7 +342,7 @@ export default function ApiProxy() {
         try {
             const updateStatus = await invoke<{ current: string; latest?: string; update_available: boolean }>('check_hub_update');
             const fp = await invoke<{ version: string; user_agent: string }>('get_hub_fingerprint');
-            const targetVersion = (updateStatus && updateStatus.latest) || (fp && fp.version) || '2.33.0';
+            const targetVersion = (updateStatus && updateStatus.latest) || (fp && fp.version) || '2.34.0';
             setLatestHubVersion(targetVersion);
             if (fp && fp.user_agent) {
                 setLatestHubUa(fp.user_agent);
@@ -341,7 +364,7 @@ export default function ApiProxy() {
                         if (mId && !next[mId]) {
                             next[mId] = {
                                 loading: false,
-                                success: log.status >= 200 && log.status < 300,
+                                success: isStrictProxySuccessStatus(log.status),
                                 status: log.status,
                                 durationMs: log.duration,
                                 accountEmail: log.account_email,
@@ -572,7 +595,6 @@ export default function ApiProxy() {
             const wasEnabled = preferredAccountId !== null;
             await updateProxyConfig({ preferred_account_id: accountId ?? undefined });
             setPreferredAccountId(accountId);
-
             // Determine appropriate message
             let message: string;
             if (accountId === null) {
@@ -806,23 +828,25 @@ export default function ApiProxy() {
         if (!appConfig) return;
         setIsResetConfirmOpen(false);
 
-        // 恢复到官方自适应暗路由默认预设 (防复活且保留内置 3 条自适应规则)
+        // 恢复到官方自适应暗路由默认预设 (防复活且保留内置自适应规则)
         const defaultCustomMapping: Record<string, string> = {
             'claude-fable-*': 'auto:claude-opus',
             'claude-opus-4-7*': 'auto:claude-opus-4-7',
             'claude-haiku-*': 'auto:gemini-flash-low',
+            'gemini-3.1-flash-lite-preview': 'auto:background',
         };
         const defaultCustomMappingExpose: Record<string, boolean> = {
             'claude-fable-*': false,
             'claude-opus-4-7*': false,
             'claude-haiku-*': false,
+            'gemini-3.1-flash-lite-preview': false,
         };
 
         const newConfig = {
             ...appConfig.proxy,
             custom_mapping: defaultCustomMapping,
             custom_mapping_expose: defaultCustomMappingExpose,
-            builtin_mapping_version: 1,
+            builtin_mapping_version: 2,
         };
 
         try {
@@ -878,14 +902,14 @@ export default function ApiProxy() {
             mappings: {
                 "gpt-4*": "gemini-3.8-flash-high",
                 "gpt-4o*": "gemini-3.8-flash-medium",
-                "gpt-3.5*": "gemini-3.1-flash-lite",
+                "gpt-3.5*": "auto:background",
                 "o1-*": "gemini-3.8-flash-high",
                 "o3-*": "gemini-3.8-flash-high",
                 "claude-3-5-sonnet-*": "gemini-3.8-flash-high",
                 "claude-3-opus-*": "gemini-3.8-flash-high",
                 "claude-opus-4-*": "gemini-3.8-flash-high",
-                "claude-haiku-*": "gemini-3.1-flash-lite",
-                "claude-3-haiku-*": "gemini-3.1-flash-lite",
+                "claude-haiku-*": "auto:background",
+                "claude-3-haiku-*": "auto:background",
             }
         },
         {
@@ -1404,6 +1428,12 @@ print(response.choices[0].message.content)`;
                         </div>
                     </div>
 
+                    {/* 全局模型-账号定向绑定 (Fixes #4004) */}
+                    <ModelAccountBindingManager
+                        bindings={appConfig.proxy.model_bindings}
+                        onChange={(newBindings) => updateProxyConfig({ model_bindings: newBindings })}
+                    />
+
                     <div className="flex items-center justify-between mb-3">
                         <div className="flex flex-col gap-1">
                             <h3 className="text-[10px] font-bold text-gray-400 uppercase tracking-widest flex items-center gap-2">
@@ -1859,7 +1889,7 @@ print(response.choices[0].message.content)`;
             const g = (f.group || '').toLowerCase();
             const fid = f.familyId.toLowerCase();
             if (selectedSeriesTab === 'Gemini 4') {
-                return g.includes('gemini 4') || fid.startsWith('gemini-4');
+                return g.includes('gemini 4') || fid.startsWith('gemini-4') || fid.startsWith('gemini-pro-orchestrator');
             }
             if (selectedSeriesTab === 'Gemini 3') {
                 return g.includes('gemini 3') || fid.startsWith('gemini-3');
@@ -2510,9 +2540,16 @@ print(response.choices[0].message.content)`;
                                                     : t('proxy.status.stopped')}
                                             </span>
                                         </div>
-                                        {status.running && (
+                                        {status.running ? (
                                             <span className="text-[10px] font-mono text-gray-400 dark:text-gray-500 truncate max-w-[130px]" title={status.base_url || `http://127.0.0.1:${appConfig.proxy.port || 8045}`}>
                                                 {status.base_url || `http://127.0.0.1:${appConfig.proxy.port || 8045}`}
+                                            </span>
+                                        ) : (
+                                            <span
+                                                className="text-[10px] text-gray-500 dark:text-gray-400 truncate max-w-[180px]"
+                                                title={`127.0.0.1:${appConfig.proxy.port || 8045}`}
+                                            >
+                                                {t('proxy.status.admin_only_port_hint', { defaultValue: 'Admin listener active, AI routes disabled' })}
                                             </span>
                                         )}
                                     </div>
@@ -2960,8 +2997,13 @@ print(response.choices[0].message.content)`;
                                                     onChange={(e) => setUaSandboxModel(e.target.value)}
                                                     className="select select-xs border-gray-300 dark:border-base-300 bg-white dark:bg-base-100 text-xs rounded-lg flex-1 font-mono"
                                                 >
+                                                    <option value="gemini-4-neon-high">gemini-4-neon-high (Gemini 4 Neon)</option>
+                                                    <option value="gemini-4-carbon-high">gemini-4-carbon-high (Gemini 4 Carbon)</option>
+                                                    <option value="gemini-pro-orchestrator-neon">gemini-pro-orchestrator-neon (Orchestrator Neon)</option>
+                                                    <option value="gemini-pro-orchestrator">gemini-pro-orchestrator (Orchestrator Carbon)</option>
                                                     <option value="gemini-4-argon">gemini-4-argon (旗舰高阶推理)</option>
-                                                    <option value="gemini-pro-orchestrator-g1-pro">gemini-pro-orchestrator-g1-pro (Orchestrator Argon)</option>
+                                                    <option value="gemini-pro-orchestrator-argon">gemini-pro-orchestrator-argon (Orchestrator Argon)</option>
+                                                    <option value="gemini-pro-orchestrator-g1-pro">gemini-pro-orchestrator-g1-pro (Orchestrator Argon Legacy)</option>
                                                     <option value="gemini-4-argon-low">gemini-4-argon-low (轻量推理)</option>
                                                     <option value="simulate_no_response">[模拟故障] 无请求回报 (上游网络超时与阶段中断)</option>
                                                     <option value="claude-opus-5-5">claude-opus-5-5</option>

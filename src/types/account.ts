@@ -1,10 +1,22 @@
 import { isFlagshipModel } from '../utils/modelCategory';
+import {
+    hasAnyCustomModelPriorities,
+    resolveEffectiveModelPriorityDetail,
+} from '../utils/modelPriority';
 
 export type ModelPriorityGroup = 'gemini' | 'claude';
 
 export interface ModelPriorities {
     gemini?: number;
     claude?: number;
+    [modelId: string]: number | undefined;
+}
+
+export type ModelAccessMode = 'all' | 'allow' | 'deny';
+
+export interface ModelAccessRule {
+    mode: ModelAccessMode;
+    patterns?: string[];
 }
 
 export interface Account {
@@ -13,6 +25,7 @@ export interface Account {
     name?: string;
     priority?: number;
     model_priorities?: ModelPriorities;
+    model_access?: ModelAccessRule;
     token: TokenData;
     device_profile?: DeviceProfile;
     device_history?: DeviceProfileVersion[];
@@ -211,15 +224,27 @@ export function checkFlagshipEligibility(
         return true;
     }
 
-    // 判据 2: Pro 套餐或灰度授权（必须在真实 quota_groups 中分配了专属旗舰分组/桶，如 neon / argon）
+    // 判据 2: Pro 套餐或灰度授权（在真实 quota_groups 中分配了专属旗舰分组/桶，如 neon / argon / carbon）
     const hasFlagshipInGroups = (groups || []).some(group => {
         const groupName = (group?.display_name || '').toLowerCase();
-        return /neon|argon/i.test(groupName)
-            || (group?.buckets || []).some(b => /neon|argon/i.test(`${b?.bucket_id || ''} ${b?.display_name || ''}`));
+        return /neon|argon|carbon/i.test(groupName)
+            || (group?.buckets || []).some(b => /neon|argon|carbon/i.test(`${b?.bucket_id || ''} ${b?.display_name || ''}`));
     });
 
     if (hasFlagshipInGroups) {
         return true;
+    }
+
+    // 判据 2.1: Pro 套餐被上游赋予了 Carbon/Neon 旗舰模型（含 Orchestrator Carbon，共享通用 Gemini 配额池）
+    if (tier === 'pro') {
+        const hasActiveSharedFlagship = models.some(m => {
+            const n = (m?.name || '').toLowerCase();
+            return (n.includes('carbon') || n.includes('neon') || n === 'gemini-pro-orchestrator')
+                && !n.includes('-disabled')
+                && !n.endsWith('_disabled')
+                && !(m as any)?.disabled;
+        });
+        if (hasActiveSharedFlagship) return true;
     }
 
     // 判据 3: 无 groups 数据时的离线/冷启动兜底（仅当服务端未返回任何 groups，且 models 明确包含非禁用旗舰模型）
@@ -247,26 +272,16 @@ export function getTierLabel(tier: 'ultra' | 'pro' | 'enterprise' | 'free'): str
 
 export function getEffectiveModelPriority(
     account: { priority?: number; model_priorities?: ModelPriorities },
-    group: ModelPriorityGroup
+    groupOrModel: ModelPriorityGroup | string
 ): number {
-    const override = account.model_priorities?.[group];
-    if (typeof override === 'number' && override >= 1 && override <= 100) {
-        return override;
-    }
-    return typeof account.priority === 'number' && account.priority >= 1 && account.priority <= 100
-        ? account.priority
-        : 50;
+    return resolveEffectiveModelPriorityDetail(account, groupOrModel).priority;
 }
 
 export function hasCustomModelPriorities(account: {
     priority?: number;
     model_priorities?: ModelPriorities;
 }): boolean {
-    if (!account.model_priorities) return false;
-    const base = typeof account.priority === 'number' ? account.priority : 50;
-    const g = account.model_priorities.gemini;
-    const c = account.model_priorities.claude;
-    return (typeof g === 'number' && g !== base) || (typeof c === 'number' && c !== base);
+    return hasAnyCustomModelPriorities(account);
 }
 
 export interface ImportAccountEntry {
