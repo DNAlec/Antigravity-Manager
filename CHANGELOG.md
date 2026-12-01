@@ -3,6 +3,12 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.5-beta.8-fork.2 (2026-12-02)**:
+        -   **[提示词流水线] 修复 AM-R001 清理顺序 (PR [#30](https://github.com/DNAlec/Antigravity-Manager/pull/30), Thanks to @DNAlec)**: 在最终信封与侧载构造后统一执行自定义 prompt 规则，避免身份归一化重新引入已替换短语；生成、辅助请求和 countTokens 使用同一终末处理。
+        -   **[兼容与热更新] (PR [#30](https://github.com/DNAlec/Antigravity-Manager/pull/30))**: 保留规则所需原文和显式替换结果，统一运行配置快照；覆盖跨 part 清洗、历史前缀、作用域、围栏代码和签名保护，不改变工具 schema。
+        -   **验证与边界**: 213 项离线定向回归通过，多轮独立复审完成；未做真实上游推理验收。原始版本已有的无规则跨 part 身份重复及无关 thinking budget 断言差异不在本次修复范围。
+        -   **升级与回滚**: main 上的 beta fork 预发布，仅发布 AMD64/ARM64 Docker Compose 镜像及附件，不更新 latest；无配置迁移，无需清理思考缓存。可固定 v5.0.5-beta.8-fork.1 回退，回退会恢复旧清理顺序。
+
     *   **v5.0.5-beta.8-fork.1 (2026-12-01)**:
         -   **[上游集成] (上游 PR #4146、#4145、#4144、#4140、#4132、#4129，Thanks to @UnnamedPeople-Chin, @cubelikeplayDaniel)**: 升级至 v5.0.5-beta.8，包含 Token 模型规则、配额 API、账号标签与排序、跨协议思考参数适配及静默刷新改进；完整来源和作者见 [集成记录](docs/releases/5.0.5-beta.8-fork.1.md) 与下方保留的上游版本日志。
         -   **[权限修复] (上游 PR [#4153](https://github.com/lbjlaq/Antigravity-Manager/pull/4153), Thanks to @DNAlec)**: 最终模型统一校验 Token 权限，禁止 effort / 图片别名绕过；受限 Opus 路由只参考授权账号。独立统一计数路径也执行权限检查。

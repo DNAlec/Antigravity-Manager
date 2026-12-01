@@ -3,6 +3,12 @@
 > Complete version history for Antigravity Tools. Return to project home at [README.md](README.md).
 
 *   **Version History**:
+    *   **v5.0.5-beta.8-fork.2 (2026-12-02)**:
+        -   **[Prompt pipeline] Fix AM-R001 rewrite ordering (PR [#30](https://github.com/DNAlec/Antigravity-Manager/pull/30), Thanks to @DNAlec)**: Apply custom prompt rules after final envelope and side-load construction so identity normalization cannot reintroduce replaced text. Generation, auxiliary requests and countTokens share the terminal stage.
+        -   **[Compatibility and hot reload] (PR [#30](https://github.com/DNAlec/Antigravity-Manager/pull/30))**: Preserve rule inputs and explicit replacements, use a consistent runtime snapshot, and cover joined-part cleanup, history prefixes, scope, fenced code and signed parts without changing tool schemas.
+        -   **Validation and limits**: 213 focused offline regressions passed, with repeated independent review. Live upstream inference has not been validated. Pre-existing duplicate identities with disabled rules and an unrelated thinking-budget assertion mismatch remain outside this fix.
+        -   **Upgrade / rollback**: Beta fork prerelease from main with AMD64/ARM64 Docker Compose images and attachments; latest remains unchanged. No configuration migration or thinking-cache reset. Pin v5.0.5-beta.8-fork.1 to roll back, which restores the previous rewrite ordering.
+
     *   **v5.0.5-beta.8-fork.1 (2026-12-01)**:
         -   **[Upstream integration] (upstream PR #4146, #4145, #4144, #4140, #4132, #4129; Thanks to @UnnamedPeople-Chin, @cubelikeplayDaniel)**: Integrate v5.0.5-beta.8, including token model rules, quota API, account tags/sorting, thinking parameter compatibility and silent refresh. Original upstream history and notes are retained; see the [integration audit](docs/releases/5.0.5-beta.8-fork.1.md) for PR authors and conflict decisions.
         -   **[Authorization] (upstream PR [#4153](https://github.com/lbjlaq/Antigravity-Manager/pull/4153), Thanks to @DNAlec)**: Enforce final model policy after effort/image rewrites and scope Opus selection to authorized accounts. Apply the policy to the fork's independent unified counting transport too.
