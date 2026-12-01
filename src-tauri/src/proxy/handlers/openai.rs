@@ -298,6 +298,101 @@ fn responses_item_tool_name(item: &Value) -> Option<&str> {
         })
 }
 
+fn responses_qualified_tool_name(item: &Value) -> Option<String> {
+    let raw_name = responses_item_tool_name(item)?;
+    let qualified = match item.get("namespace").and_then(Value::as_str) {
+        Some(ns) if !ns.trim().is_empty() => {
+            crate::proxy::mappers::openai::request::qualify_namespace_tool_name(ns, raw_name)
+        }
+        _ => raw_name.to_string(),
+    };
+    Some(qualified)
+}
+
+fn merge_tool_entry(tools: &mut Vec<Value>, new_tool: Value) {
+    let new_type = new_tool.get("type").and_then(Value::as_str).unwrap_or("");
+    if new_type == "namespace" {
+        let new_ns = new_tool
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let new_sub_tools = new_tool
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if !new_ns.is_empty() {
+            if let Some(existing_ns) = tools.iter_mut().find(|t| {
+                t.get("type").and_then(Value::as_str) == Some("namespace")
+                    && t.get("name").and_then(Value::as_str).map(str::trim) == Some(new_ns)
+            }) {
+                let existing_arr = existing_ns.as_object_mut().and_then(|obj| {
+                    obj.entry("tools")
+                        .or_insert_with(|| Value::Array(Vec::new()))
+                        .as_array_mut()
+                });
+                if let Some(arr) = existing_arr {
+                    for sub in new_sub_tools {
+                        merge_tool_entry(arr, sub);
+                    }
+                    return;
+                }
+            }
+        }
+        tools.push(new_tool);
+        return;
+    }
+
+    let new_name = responses_item_tool_name(&new_tool)
+        .or_else(|| (!new_type.is_empty()).then_some(new_type))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(ref target_name) = new_name {
+        if let Some(existing) = tools.iter_mut().find(|t| {
+            let t_type = t.get("type").and_then(Value::as_str).unwrap_or("");
+            t_type != "namespace"
+                && responses_item_tool_name(t)
+                    .or_else(|| (!t_type.is_empty()).then_some(t_type))
+                    .map(str::trim)
+                    == Some(target_name.as_str())
+        }) {
+            *existing = new_tool;
+            return;
+        }
+    }
+    tools.push(new_tool);
+}
+
+fn merge_additional_tools_from_input(body: &mut Value) {
+    let mut extracted = Vec::new();
+    if let Some(items) = body.get("input").and_then(Value::as_array) {
+        for item in items {
+            if responses_input_item_type(item) == "additional_tools" {
+                if let Some(arr) = item.get("tools").and_then(Value::as_array) {
+                    extracted.extend(arr.iter().cloned());
+                }
+            }
+        }
+    }
+    if extracted.is_empty() {
+        return;
+    }
+    if let Some(obj) = body.as_object_mut() {
+        let mut tools = obj
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for tool in extracted {
+            merge_tool_entry(&mut tools, tool);
+        }
+        obj.insert("tools".to_string(), Value::Array(tools));
+    }
+}
+
 fn push_responses_content_part(
     mut part: Value,
     text_parts: &mut Vec<String>,
@@ -822,9 +917,22 @@ pub(crate) fn is_request_structured_output(req: &OpenAIRequest) -> bool {
         || req.text.as_ref().and_then(|t| t.get("format")).is_some()
 }
 
+#[cfg(test)]
 fn convert_chat_response_to_responses(
     chat_response: &OpenAIResponse,
     is_structured_output: bool,
+) -> Value {
+    convert_chat_response_to_responses_with_custom_tools(
+        chat_response,
+        is_structured_output,
+        &std::collections::HashSet::new(),
+    )
+}
+
+fn convert_chat_response_to_responses_with_custom_tools(
+    chat_response: &OpenAIResponse,
+    is_structured_output: bool,
+    custom_tool_names: &std::collections::HashSet<String>,
 ) -> Value {
     let mut output = Vec::new();
 
@@ -890,14 +998,25 @@ fn convert_chat_response_to_responses(
             };
             let call_id = tool_call.call_id.as_deref().unwrap_or(&tool_call.id);
             let (actual_name, namespace) = split_namespace_tool_name(&function.name);
+            let is_custom_tool = crate::proxy::mappers::openai::is_custom_tool_name(
+                &function.name,
+                &actual_name,
+                custom_tool_names,
+            );
             let mut item = json!({
-                "id": format!("fc_{}", uuid::Uuid::new_v4().simple()),
-                "type": "function_call",
+                "id": format!("{}_{}", if is_custom_tool { "ctc" } else { "fc" }, uuid::Uuid::new_v4().simple()),
+                "type": if is_custom_tool { "custom_tool_call" } else { "function_call" },
                 "status": "completed",
                 "call_id": call_id,
                 "name": actual_name,
-                "arguments": function.arguments
             });
+            if is_custom_tool {
+                item["input"] = json!(crate::proxy::mappers::openai::extract_custom_tool_input(
+                    &function.arguments
+                ));
+            } else {
+                item["arguments"] = json!(function.arguments);
+            }
             if let Some(namespace) = namespace {
                 item["namespace"] = json!(namespace);
             }
@@ -2089,11 +2208,14 @@ mod variant_tests {
             .expect("Claude Opus 4.6 thinking must resolve");
         let request_thinking = ThinkingConfig {
             thinking_type: Some("enabled".to_string()),
-            budget_tokens: Some(spec.effective_thinking_budget(client_budget)),
+            budget_tokens: Some(spec.effective_thinking_budget(client_budget) as i64),
             effort: None,
         };
 
-        assert_eq!(request_thinking.budget_tokens, client_budget);
+        assert_eq!(
+            request_thinking.budget_tokens,
+            client_budget.map(|v| v as i64)
+        );
     }
 
     #[test]
@@ -2103,7 +2225,7 @@ mod variant_tests {
             .expect("Claude Opus 4.6 thinking must resolve");
         let request_thinking = ThinkingConfig {
             thinking_type: Some("enabled".to_string()),
-            budget_tokens: Some(spec.effective_thinking_budget(client_budget)),
+            budget_tokens: Some(spec.effective_thinking_budget(client_budget) as i64),
             effort: None,
         };
 
@@ -2182,6 +2304,12 @@ pub async fn handle_chat_completions(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_lowercase();
+    if let (Some(ctx), Some(identity)) = (
+        crate::proxy::pipeline::budget::current(),
+        user_identity.as_ref(),
+    ) {
+        ctx.set_model_access(identity.model_access.clone(), &model_name);
+    }
     // [FIX] Only redirect non-native image aliases (dall-e / midjourney) to the
     // images-generations shim. Native Gemini image models (gemini-3-pro-image*) must
     // flow through the normal pipeline (transform_openai_request -> resolve_request_config),
@@ -2201,22 +2329,45 @@ pub async fn handle_chat_completions(
         return intercept_chat_to_image(
             state,
             headers,
-            user_identity.map(|identity| identity.token_id.clone()),
+            user_identity
+                .as_ref()
+                .map(|identity| identity.token_id.clone()),
+            user_identity
+                .as_ref()
+                .and_then(|id| id.allowed_accounts())
+                .cloned(),
             body,
             &model_name,
         )
         .await;
     }
 
+    let allowed_accounts = user_identity
+        .as_ref()
+        .and_then(|id| id.allowed_accounts())
+        .cloned();
+
     // [MODEL GATE] 入站模型闸门：缺失/不存在 → 404 model not exist；全池无配额 → 502 no quota accounts
-    if let Err(rejection) = crate::proxy::handlers::common::enforce_model_gate(
+    // 门禁已统一完成自定义映射、后台模型与 auto:* 解析；下方直接复用结果，避免二次解析。
+    let gated = match crate::proxy::handlers::common::enforce_model_gate_resolved_scoped(
         &state,
         Some(body.get("model").and_then(|v| v.as_str()).unwrap_or("")),
         "openai",
         upstream_recorder.as_ref().map(|recorder| &recorder.0),
+        allowed_accounts.as_ref(),
     )
     .await
     {
+        Ok(gated) => gated,
+        Err(rejection) => return Ok(rejection),
+    };
+    if let Err(rejection) = crate::proxy::handlers::common::enforce_token_model_access(
+        user_identity.as_ref().map(|e| &e.0),
+        body.get("model").and_then(|v| v.as_str()).unwrap_or(""),
+        Some(&gated.model),
+        "openai",
+        upstream_recorder.as_ref().map(|recorder| &recorder.0),
+    ) {
         return Ok(rejection);
     }
 
@@ -2250,6 +2401,9 @@ pub async fn handle_chat_completions(
     });
     let mut openai_req: OpenAIRequest = serde_json::from_value(body)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid request: {}", e)))?;
+    // 保留原始请求名（含 -online 后缀供联网探测与审计），同时无条件复用门禁单次解析结果
+    let original_requested_model = openai_req.model.clone();
+    openai_req.model = gated.model.clone();
 
     // Safety: Ensure messages is not empty
     if openai_req.messages.is_empty() {
@@ -2340,43 +2494,13 @@ pub async fn handle_chat_completions(
         || model_lower.ends_with("-low")
         || model_lower.ends_with("-extra-low");
 
-    let client_switch = crate::proxy::pipeline::extract_client_thinking_switch(
-        openai_req
-            .thinking
-            .as_ref()
-            .and_then(|t| t.thinking_type.as_deref()),
-        openai_req
-            .thinking
-            .as_ref()
-            .and_then(|t| t.budget_tokens.map(|b| b as u64))
-            .or_else(|| {
-                openai_req
-                    .reasoning
-                    .as_ref()
-                    .and_then(|r| r.max_tokens.map(|b| b as u64))
-            }),
-        openai_req
-            .reasoning_effort
-            .as_deref()
-            .or_else(|| {
-                openai_req
-                    .reasoning
-                    .as_ref()
-                    .and_then(|r| r.effort.as_deref())
-            })
-            .or_else(|| {
-                openai_req
-                    .thinking
-                    .as_ref()
-                    .and_then(|t| t.effort.as_deref())
-            }),
-    );
+    let thinking_inputs = openai_req.extract_thinking_inputs();
+    let client_switch = thinking_inputs.client_switch();
 
-    let raw_client_budget = openai_req
-        .thinking
-        .as_ref()
-        .and_then(|t| t.budget_tokens)
-        .or_else(|| openai_req.reasoning.as_ref().and_then(|r| r.max_tokens));
+    let raw_client_budget = thinking_inputs
+        .raw_budget
+        .filter(|&b| b > 0)
+        .and_then(|b| u32::try_from(b).ok());
 
     // 客户端直控模式已下线：高世代/显式档位模型一律清理客户端预算，由流水线按官方结构体决定
     let client_budget = if is_v3_or_above || is_explicit_tier_model {
@@ -2396,22 +2520,24 @@ pub async fn handle_chat_completions(
         client_budget
     };
 
-    let effort_hint: Option<String> = openai_req
-        .reasoning_effort
-        .as_ref()
-        .map(|s| s.to_string())
-        .or_else(|| openai_req.reasoning.as_ref().and_then(|r| r.effort.clone()))
-        .or_else(|| openai_req.thinking.as_ref().and_then(|t| t.effort.clone()));
+    let raw_effort: Option<String> = thinking_inputs.effort.clone();
+    let raw_effort_signal = raw_effort.clone().or_else(|| {
+        if client_switch.is_disabled() {
+            Some("none".to_string())
+        } else {
+            None
+        }
+    });
+    let thinking_intent =
+        crate::proxy::pipeline::resolve_thinking_intent(client_switch, raw_effort.as_deref());
+    let effort_hint = thinking_intent.routing_effort.clone();
     let canonical_model = openai_req.model.clone();
     // [ROUTE SINGLE ENTRY] 路由只由 router 决定；variant 仅根据已路由的物理模型解析 spec。
-    openai_req.model = {
-        let mapping = state.custom_mapping.read().await;
-        crate::proxy::common::model_mapping::resolve_model_route_with_effort(
-            &openai_req.model,
-            &mapping,
-            effort_hint.as_deref(),
-        )
-    };
+    openai_req.model = crate::proxy::common::model_mapping::finalize_gated_model_route(
+        &openai_req.model,
+        gated.from_custom_route,
+        effort_hint.as_deref(),
+    );
     let variant_spec = crate::proxy::common::variant_mapping::resolve_spec_exact(
         &openai_req.model,
         effective_budget_hint,
@@ -2436,8 +2562,9 @@ pub async fn handle_chat_completions(
         } else {
             openai_req.thinking = Some(crate::proxy::mappers::openai::models::ThinkingConfig {
                 thinking_type: Some("enabled".to_string()),
-                budget_tokens: spec.budget_tokens_option(None),
-                effort: effort_hint.clone(),
+                budget_tokens: spec.budget_tokens_option(None).map(|b| b as i64),
+                // 保留客户端原始 effort/关闭信号，确保下游 configure_inbound_thinking 只做单次映射
+                effort: raw_effort_signal.clone(),
             });
         }
         // 尊重客户端显式 max_tokens，只做官方硬顶收敛（不再无条件抬到官方上限）
@@ -2474,14 +2601,10 @@ pub async fn handle_chat_completions(
     let mut degraded_gemini_body: Option<Value> = None;
 
     // 2. 模型路由解析 (移到循环外以支持在所有路径返回 X-Mapped-Model)
-    // [2026-10-29] 四协议统一抽象：显式关闭思考（thinking.type=disabled / budget=0 / effort=none）
-    // 归一为路由意图 "none"，由路由层按官方档位数组降为最低档。
-    let route_effort =
-        crate::proxy::pipeline::routing_effort(client_switch.is_disabled(), effort_hint.as_deref());
-    let mapped_model = crate::proxy::common::model_mapping::resolve_model_route_with_effort(
+    let mapped_model = crate::proxy::common::model_mapping::finalize_gated_model_route(
         &openai_req.model,
-        &*state.custom_mapping.read().await,
-        route_effort,
+        gated.from_custom_route,
+        effort_hint.as_deref(),
     );
     let anchor = SessionManager::openai_content_anchor(&openai_req);
     let session_scope = crate::proxy::thinking_store::SessionScope::resolve(
@@ -2520,7 +2643,7 @@ pub async fn handle_chat_completions(
             .as_ref()
             .map(|list| list.iter().cloned().collect());
         let config = crate::proxy::mappers::common_utils::resolve_request_config(
-            &openai_req.model,
+            &original_requested_model,
             &mapped_model,
             &tools_val,
             None, // size (not used in handler, transform_openai_request handles it)
@@ -2538,12 +2661,13 @@ pub async fn handle_chat_completions(
         } else if config.request_type == "image_gen" {
             drop(image_permit.take());
             match token_manager
-                .get_image_token(
+                .get_image_token_scoped(
                     force_rotate,
                     Some(&affinity_key),
                     &mapped_model,
                     &image_scheduler,
                     request_timeout,
+                    allowed_accounts.as_ref(),
                 )
                 .await
             {
@@ -2559,12 +2683,13 @@ pub async fn handle_chat_completions(
             }
         } else {
             let mut token_result = token_manager
-                .get_token_filtered(
+                .get_token_scoped(
                     &config.request_type,
                     force_rotate,
                     Some(&affinity_key),
                     &mapped_model,
                     &attempted_accounts,
+                    allowed_accounts.as_ref(),
                 )
                 .await;
 
@@ -2576,12 +2701,13 @@ pub async fn handle_chat_completions(
                         );
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     token_result = token_manager
-                        .get_token_filtered(
+                        .get_token_scoped(
                             &config.request_type,
                             true,
                             Some(&affinity_key),
                             &mapped_model,
                             &attempted_accounts,
+                            allowed_accounts.as_ref(),
                         )
                         .await;
                 }
@@ -3009,7 +3135,7 @@ pub async fn handle_chat_completions(
                             false,
                             config.request_type == "image_gen",
                             is_thinking,
-                            None,
+                            crate::proxy::pipeline::budget::estimated_tokens(),
                         ),
                     );
                     match crate::proxy::pipeline::stream_peek::peek_first_data(
@@ -3547,8 +3673,8 @@ pub async fn handle_chat_completions(
         }
 
         let sticky_cfg = token_manager.get_sticky_config().await;
-        // [Grace Policy] 非 CacheFirst 下维持 429 微间隙 GraceRetry 账号池保护（每账号限 1 次）；
-        // CacheFirst 下统一由 plan_http_retry 对瞬态 500/503/529 及可恢复 429 执行原地退避并保住 KV 缓存。
+        let allow_grace =
+            crate::proxy::pipeline::rotation::scheduling_allows_grace(sticky_cfg.mode, pool_size);
         let http_plan = retry_state.plan_http_retry(
             &account_id,
             status_code,
@@ -3560,7 +3686,7 @@ pub async fn handle_chat_completions(
             sticky_cfg.mode,
             config.request_type != "image_gen",
             sticky_cfg.max_wait_seconds,
-            true,
+            allow_grace,
             &classification,
         );
 
@@ -3698,13 +3824,26 @@ pub async fn handle_chat_completions(
 
         // [FIX session-1M] 上游按 sessionId 在服务端累计会话输入,长工具循环会把累计推过 1M,
         // 之后该 sessionId 的所有请求都 400 "input token count exceeds ... 1048576"。
-        // 给 (账号, 对话) 的 sessionId 升代并立即重试:新 sessionId = 上游全新会话,对话无感恢复。
-        if status_code == 400 && error_text.contains("exceeds the maximum number of tokens") {
+        // 给 (账号, 对话) 的 sessionId 升代并在同账号立即重试 1 次：若仍 400 说明单包物理超限，直接退出。
+        if crate::proxy::pipeline::UpstreamClassification::is_input_token_limit_exceeded(
+            status_code,
+            &error_text,
+        ) && !heal_flags.retried_session_token_limit_bump
+        {
+            heal_flags.retried_session_token_limit_bump = true;
             let generation = crate::proxy::common::session::bump_session(&account_id, &store_key);
             tracing::warn!(
-                "[OpenAI] Upstream session token accumulation exceeded 1M on account {}. sessionId bumped to generation {}, retrying with a fresh upstream session.",
+                "[OpenAI] Upstream session token accumulation exceeded 1M on account {}. sessionId bumped to generation {}, retrying once on same account.",
                 email, generation
             );
+            force_rotate = false;
+            retry_credentials = Some((
+                access_token.clone(),
+                project_id.clone(),
+                email.clone(),
+                account_id.clone(),
+                0,
+            ));
             continue; // 重试:下一轮 transform 时读取新代数,派生全新 sessionId
         }
 
@@ -3791,26 +3930,46 @@ pub async fn handle_completions(
     let is_codex_style = body.get("input").is_some() || body.get("instructions").is_some();
     let store_response = responses_store_enabled(&body);
 
+    let allowed_accounts = user_identity
+        .as_ref()
+        .and_then(|id| id.allowed_accounts())
+        .cloned();
+
     // [MODEL GATE] /v1/completions 与 /responses 系列同样必须在选号前完成模型校验：
     // 不存在 → 404 model not exist；全池无配额 → 502 no quota accounts。
     // 两者均为网关自答：直接返回，不罚号、不解绑粘性、不进入上游重试。
     // 未携带 model 的请求不在此处拦截（交由协议自身校验）。
-    if let Some(requested_model) = body.get("model").and_then(|v| v.as_str()) {
-        if let Err(rejection) = crate::proxy::handlers::common::enforce_model_gate(
+    let gated_model = if let Some(requested_model) = body.get("model").and_then(|v| v.as_str()) {
+        let protocol = if is_responses_api {
+            "openai_responses"
+        } else {
+            "openai_completions"
+        };
+        let gated = match crate::proxy::handlers::common::enforce_model_gate_resolved_scoped(
             &state,
             Some(requested_model),
-            if is_responses_api {
-                "openai_responses"
-            } else {
-                "openai_completions"
-            },
+            protocol,
             upstream_recorder.as_ref().map(|recorder| &recorder.0),
+            allowed_accounts.as_ref(),
         )
         .await
         {
+            Ok(gated) => gated,
+            Err(rejection) => return rejection,
+        };
+        if let Err(rejection) = crate::proxy::handlers::common::enforce_token_model_access(
+            user_identity.as_ref().map(|e| &e.0),
+            requested_model,
+            Some(&gated.model),
+            protocol,
+            upstream_recorder.as_ref().map(|recorder| &recorder.0),
+        ) {
             return rejection;
         }
-    }
+        Some(gated)
+    } else {
+        None
+    };
 
     // [MULTI-TURN] 支持 previous_response_id 链式历史恢复
     // 当客户端通过 HTTP POST /v1/responses 传入 previous_response_id 时，
@@ -3909,6 +4068,7 @@ pub async fn handle_completions(
 
     // 1. Convert Payload to Messages (Shared Chat Format)
     if is_codex_style {
+        merge_additional_tools_from_input(&mut body);
         let instructions = body
             .get("instructions")
             .and_then(|v| v.as_str())
@@ -3967,15 +4127,16 @@ pub async fn handle_completions(
                             .unwrap_or("unknown");
 
                         let name = if item_type == "local_shell_call" {
-                            "shell"
+                            "shell".to_string()
                         } else if item_type == "web_search_call" {
-                            "google_search"
+                            "google_search".to_string()
                         } else {
-                            responses_item_tool_name(item).unwrap_or("unknown")
+                            responses_qualified_tool_name(item)
+                                .unwrap_or_else(|| "unknown".to_string())
                         };
 
-                        call_id_to_name.insert(call_id.to_string(), name.to_string());
                         tracing::debug!("Mapped call_id {} to name {}", call_id, name);
+                        call_id_to_name.insert(call_id.to_string(), name);
                     }
                     _ => {}
                 }
@@ -4101,7 +4262,8 @@ pub async fn handle_completions(
                     }
                     "function_call" | "custom_tool_call" | "local_shell_call"
                     | "web_search_call" => {
-                        let mut name = responses_item_tool_name(&item).unwrap_or("unknown");
+                        let mut name = responses_qualified_tool_name(&item)
+                            .unwrap_or_else(|| "unknown".to_string());
                         let mut args_str = item
                             .get("arguments")
                             .and_then(|v| v.as_str())
@@ -4120,7 +4282,7 @@ pub async fn handle_completions(
                                     .unwrap_or_else(|_| "{}".to_string());
                             }
                         } else if item_type == "local_shell_call" {
-                            name = "shell";
+                            name = "shell".to_string();
                             if let Some(action) = item.get("action") {
                                 if let Some(exec) = action.get("exec") {
                                     let mut args_obj = serde_json::Map::new();
@@ -4142,7 +4304,7 @@ pub async fn handle_completions(
                                 }
                             }
                         } else if item_type == "web_search_call" {
-                            name = "google_search";
+                            name = "google_search".to_string();
                             if let Some(action) = item.get("action") {
                                 let mut args_obj = serde_json::Map::new();
                                 if let Some(q) = action.get("query") {
@@ -4324,7 +4486,7 @@ pub async fn handle_completions(
                                             .and_then(|v| v.as_str())
                                             .unwrap_or("");
                                         let name =
-                                            obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                            responses_qualified_tool_name(item).unwrap_or_default();
                                         let mut arguments = obj
                                             .get("arguments")
                                             .and_then(|v| v.as_str())
@@ -4370,6 +4532,7 @@ pub async fn handle_completions(
                                             "content": output_str,
                                         }));
                                     }
+                                    "additional_tools" => {}
                                     _ => {
                                         messages.push(item.clone());
                                     }
@@ -4519,53 +4682,34 @@ pub async fn handle_completions(
 
     let client_tool_names =
         crate::proxy::mappers::openai::request::extract_client_tool_names(&openai_req.tools);
+    let custom_tool_names =
+        crate::proxy::mappers::openai::request::collect_custom_tool_names(&openai_req.tools);
 
     // Server-authoritative thinking: do NOT prefill messages.reasoning_content from
     // SignatureCache. OpenAI mapping ignores client/cached reasoning text and fills
     // placeholders via ThinkingStore hydrate + finalize instead.
 
-    let effort_hint = openai_req
-        .reasoning_effort
-        .as_deref()
-        .or_else(|| {
-            openai_req
-                .reasoning
-                .as_ref()
-                .and_then(|r| r.effort.as_deref())
-        })
-        .or_else(|| {
-            openai_req
-                .thinking
-                .as_ref()
-                .and_then(|t| t.effort.as_deref())
-        });
-
-    let route_effort = crate::proxy::pipeline::routing_effort(
-        crate::proxy::pipeline::extract_client_thinking_switch(
-            openai_req
-                .thinking
-                .as_ref()
-                .and_then(|t| t.thinking_type.as_deref()),
-            openai_req
-                .thinking
-                .as_ref()
-                .and_then(|t| t.budget_tokens.map(|b| b as u64))
-                .or_else(|| {
-                    openai_req
-                        .reasoning
-                        .as_ref()
-                        .and_then(|r| r.max_tokens.map(|b| b as u64))
-                }),
-            effort_hint,
+    let thinking_inputs = openai_req.extract_thinking_inputs();
+    let effort_hint = thinking_inputs.effort.as_deref();
+    let client_switch = thinking_inputs.client_switch();
+    let thinking_intent =
+        crate::proxy::pipeline::resolve_thinking_intent(client_switch, effort_hint);
+    let route_effort = thinking_intent.routing_effort.as_deref();
+    let original_requested_model = openai_req.model.clone();
+    let mapped_model = if let Some(ref gated) = gated_model {
+        openai_req.model = gated.model.clone();
+        crate::proxy::common::model_mapping::finalize_gated_model_route(
+            &openai_req.model,
+            gated.from_custom_route,
+            route_effort,
         )
-        .is_disabled(),
-        effort_hint,
-    );
-    let mapped_model = crate::proxy::common::model_mapping::resolve_model_route_with_effort(
-        &openai_req.model,
-        &*state.custom_mapping.read().await,
-        route_effort,
-    );
+    } else {
+        crate::proxy::common::model_mapping::resolve_model_route_with_effort(
+            &openai_req.model,
+            &*state.custom_mapping.read().await,
+            route_effort,
+        )
+    };
     let trace_id = format!("req_{}", chrono::Utc::now().timestamp_subsec_millis());
     if debug_logger::is_enabled(&debug_cfg) {
         if let Some(ledger) = normalized_interaction_ledger {
@@ -4658,7 +4802,7 @@ pub async fn handle_completions(
             .as_ref()
             .map(|list| list.iter().cloned().collect());
         let config = crate::proxy::mappers::common_utils::resolve_request_config(
-            &openai_req.model,
+            &original_requested_model,
             &mapped_model,
             &tools_val,
             None, // size
@@ -4675,12 +4819,13 @@ pub async fn handle_completions(
             credentials
         } else {
             let mut token_result = token_manager
-                .get_token_filtered(
+                .get_token_scoped(
                     &config.request_type,
                     force_rotate,
                     session_id,
                     &mapped_model,
                     &attempted_accounts,
+                    allowed_accounts.as_ref(),
                 )
                 .await;
 
@@ -4692,12 +4837,13 @@ pub async fn handle_completions(
                         );
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     token_result = token_manager
-                        .get_token_filtered(
+                        .get_token_scoped(
                             &config.request_type,
                             true,
                             session_id,
                             &mapped_model,
                             &attempted_accounts,
+                            allowed_accounts.as_ref(),
                         )
                         .await;
                 }
@@ -5082,7 +5228,7 @@ pub async fn handle_completions(
                 if client_wants_stream {
                     let mut session_completion_rx = None;
                     let openai_stream = if is_codex_style {
-                        use crate::proxy::mappers::openai::streaming::create_codex_sse_stream_with_anchor;
+                        use crate::proxy::mappers::openai::streaming::create_codex_sse_stream_with_anchor_and_custom_tools;
                         let completion_tx = if store_response {
                             let (tx, rx) = tokio::sync::oneshot::channel();
                             session_completion_rx = Some(rx);
@@ -5090,7 +5236,7 @@ pub async fn handle_completions(
                         } else {
                             None
                         };
-                        create_codex_sse_stream_with_anchor(
+                        create_codex_sse_stream_with_anchor_and_custom_tools(
                             gemini_stream,
                             openai_req.model.clone(),
                             session_id_str.clone(),
@@ -5100,6 +5246,7 @@ pub async fn handle_completions(
                             completion_tx,
                             store_response,
                             Some(causal_anchor),
+                            custom_tool_names.clone(),
                         )
                     } else {
                         use crate::proxy::mappers::openai::streaming::create_legacy_sse_stream_with_anchor;
@@ -5355,8 +5502,11 @@ pub async fn handle_completions(
 
                             if is_responses_api {
                                 let is_structured = is_request_structured_output(&openai_req);
-                                let mut resp =
-                                    convert_chat_response_to_responses(&chat_resp, is_structured);
+                                let mut resp = convert_chat_response_to_responses_with_custom_tools(
+                                    &chat_resp,
+                                    is_structured,
+                                    &custom_tool_names,
+                                );
                                 resp["id"] = json!(response_id_for_save.clone());
                                 let outputs = resp
                                     .get("output")
@@ -5557,7 +5707,11 @@ pub async fn handle_completions(
 
             if is_responses_api {
                 let is_structured = is_request_structured_output(&openai_req);
-                let resp = convert_chat_response_to_responses(&chat_resp, is_structured);
+                let resp = convert_chat_response_to_responses_with_custom_tools(
+                    &chat_resp,
+                    is_structured,
+                    &custom_tool_names,
+                );
                 if debug_logger::is_enabled(&debug_cfg) {
                     let payload = json!({
                         "kind": "exchange_summary",
@@ -5692,6 +5846,29 @@ pub async fn handle_completions(
             retry_after.as_deref(),
         );
 
+        // [FIX session-1M / #4024] 上游按 sessionId 在服务端累计会话输入，最多升代同账号重试 1 次
+        if crate::proxy::pipeline::UpstreamClassification::is_input_token_limit_exceeded(
+            status_code,
+            &error_text,
+        ) && !heal_flags.retried_session_token_limit_bump
+        {
+            heal_flags.retried_session_token_limit_bump = true;
+            let generation = crate::proxy::common::session::bump_session(&account_id, &store_key);
+            tracing::warn!(
+                "[OpenAI-Responses] Upstream session token accumulation exceeded 1M on account {}. sessionId bumped to generation {}, retrying once on same account.",
+                email, generation
+            );
+            force_rotate = false;
+            retry_credentials = Some((
+                access_token.clone(),
+                project_id.clone(),
+                email.clone(),
+                account_id.clone(),
+                0,
+            ));
+            continue;
+        }
+
         // [Pipeline Auto-Heal] 503 过载 / 400 tool_choice 冲突 / 400 损坏图片：统一在同一账号原地修复重试
         if let Some(heal) = crate::proxy::pipeline::try_auto_heal(
             &classification,
@@ -5806,8 +5983,8 @@ pub async fn handle_completions(
         }
 
         let sticky_cfg = token_manager.get_sticky_config().await;
-        // [Grace Policy] 非 CacheFirst 下维持 429 微间隙 GraceRetry 账号池保护（每账号限 1 次）；
-        // CacheFirst 下统一由 plan_http_retry 对瞬态 500/503/529 及可恢复 429 执行原地退避并保住 KV 缓存。
+        let allow_grace =
+            crate::proxy::pipeline::rotation::scheduling_allows_grace(sticky_cfg.mode, pool_size);
         let http_plan = retry_state.plan_http_retry(
             &account_id,
             status_code,
@@ -5819,7 +5996,7 @@ pub async fn handle_completions(
             sticky_cfg.mode,
             config.request_type != "image_gen",
             sticky_cfg.max_wait_seconds,
-            true,
+            allow_grace,
             &classification,
         );
 
@@ -6025,8 +6202,17 @@ mod model_probe_compatibility_tests {
     }
 }
 
-pub async fn handle_list_models(State(state): State<AppState>) -> impl IntoResponse {
-    let entries = crate::proxy::handlers::common::collect_model_list_entries(&state).await;
+pub async fn handle_list_models(
+    State(state): State<AppState>,
+    user_identity: Option<
+        axum::extract::Extension<crate::proxy::middleware::auth::UserTokenIdentity>,
+    >,
+) -> impl IntoResponse {
+    let entries = crate::proxy::handlers::common::collect_model_list_entries_scoped(
+        &state,
+        user_identity.as_ref().map(|e| &e.0),
+    )
+    .await;
     let data = crate::proxy::handlers::common::openai_style_model_objects(entries);
 
     Json(json!({
@@ -6040,20 +6226,34 @@ pub async fn handle_list_models(State(state): State<AppState>) -> impl IntoRespo
 pub async fn handle_retrieve_model(
     State(state): State<AppState>,
     axum::extract::Path(model): axum::extract::Path<String>,
+    user_identity: Option<
+        axum::extract::Extension<crate::proxy::middleware::auth::UserTokenIdentity>,
+    >,
 ) -> impl IntoResponse {
     use crate::proxy::common::model_mapping::{
         find_dynamic_model, get_all_dynamic_models_metadata,
     };
 
     // [MODEL GATE] GET /v1/models/:model 探测端点同样接入门禁（含已下线模型族 404）
-    if let Err(rejection) = crate::proxy::handlers::common::enforce_model_gate(
+    let gated_model = match crate::proxy::handlers::common::enforce_model_gate_scoped(
         &state,
         Some(model.as_str()),
         "openai",
         None,
+        user_identity.as_ref().and_then(|id| id.allowed_accounts()),
     )
     .await
     {
+        Ok(resolved) => resolved,
+        Err(rejection) => return rejection,
+    };
+    if let Err(rejection) = crate::proxy::handlers::common::enforce_token_model_access(
+        user_identity.as_ref().map(|e| &e.0),
+        model.as_str(),
+        Some(&gated_model),
+        "openai",
+        None,
+    ) {
         return rejection;
     }
 
@@ -6153,6 +6353,7 @@ async fn intercept_chat_to_image(
     state: AppState,
     headers: HeaderMap,
     tenant_id: Option<String>,
+    allowed_accounts: Option<std::collections::HashSet<String>>,
     body: Value,
     model_name: &str,
 ) -> Result<Response, (StatusCode, String)> {
@@ -6195,7 +6396,9 @@ async fn intercept_chat_to_image(
         "response_format": "url"
     });
 
-    match handle_images_generations_internal(state, headers, tenant_id, img_req).await {
+    match handle_images_generations_internal(state, headers, tenant_id, allowed_accounts, img_req)
+        .await
+    {
         Ok((email, img_res)) => {
             // Extract URL
             let mut img_markdown = String::new();
@@ -6292,10 +6495,31 @@ pub async fn handle_images_generations(
     >,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let req_model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("gemini-3.1-flash-image");
+    let mapped_model = state.custom_mapping.read().await.get(req_model).cloned();
+    if let Err(rejection) = crate::proxy::handlers::common::enforce_token_model_access(
+        user_identity.as_ref().map(|e| &e.0),
+        req_model,
+        mapped_model.as_deref(),
+        "openai",
+        None,
+    ) {
+        return Ok(rejection);
+    }
+
     match handle_images_generations_internal(
         state,
         headers,
-        user_identity.map(|identity| identity.token_id.clone()),
+        user_identity
+            .as_ref()
+            .map(|identity| identity.token_id.clone()),
+        user_identity
+            .as_ref()
+            .and_then(|id| id.allowed_accounts())
+            .cloned(),
         body,
     )
     .await
@@ -6319,6 +6543,7 @@ pub async fn handle_images_generations_internal(
     state: AppState,
     headers: HeaderMap,
     tenant_id: Option<String>,
+    allowed_accounts: Option<std::collections::HashSet<String>>,
     body: Value,
 ) -> Result<(String, Value), (StatusCode, String, Option<String>)> {
     // 1. 解析请求参数
@@ -6343,13 +6568,15 @@ pub async fn handle_images_generations_internal(
 
     // [MODEL GATE] 生图入口做存在性校验（不做整池配额检查，避免与文本配额桶误杀）：
     // 不存在 / 已下线 → 404 model not exist，属于网关自答，不进入选号与账号惩罚。
-    if let Some((status, reason)) = crate::proxy::common::model_gate::gate_inbound_model_exists(
-        Some(model),
-        &state.custom_mapping,
-        &state.token_manager,
-    )
-    .await
-    .rejection()
+    if let Some((status, reason)) =
+        crate::proxy::common::model_gate::gate_inbound_model_exists_scoped(
+            Some(model),
+            &state.custom_mapping,
+            &state.token_manager,
+            allowed_accounts.as_ref(),
+        )
+        .await
+        .rejection()
     {
         return Err((status, reason.to_string(), None));
     }
@@ -6439,6 +6666,7 @@ pub async fn handle_images_generations_internal(
         let attempted_account = attempted_account.clone();
         let image_scheduler = image_scheduler.clone();
         let affinity_key = affinity_key.clone();
+        let allowed_accounts = allowed_accounts.clone();
 
         tasks.spawn(async move {
             let mut image_permit = None;
@@ -6468,12 +6696,13 @@ pub async fn handle_images_generations_internal(
                     } else {
                         drop(image_permit.take());
                         match token_manager
-                            .get_image_token(
+                            .get_image_token_scoped(
                                 force_rotate,
                                 Some(&affinity_key),
                                 &model_to_use,
                                 &image_scheduler,
                                 request_timeout,
+                                allowed_accounts.as_ref(),
                             )
                             .await
                         {
@@ -6682,7 +6911,7 @@ pub async fn handle_images_generations_internal(
                                             &account_id,
                                             Some(&model_to_use),
                                         );
-                                    return Ok((json, email));
+                                    return Ok((json, email, account_id));
                                 }
 
                                 // [Fixes #3756] 上游虽返回 200，但未包含合法图片数据（如安全策略拦截、拒答或空候选集）
@@ -6766,15 +6995,19 @@ pub async fn handle_images_generations_internal(
     let mut images: Vec<Value> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut used_email: Option<String> = None;
+    let mut used_account_ids: Vec<String> = Vec::new();
     let mut failure_statuses = FailureStatusTracker::default();
 
     while let Some(task) = tasks.join_next().await {
         match task {
             Ok(result) => match result {
-                Ok((gemini_resp, email_used)) => {
+                Ok((gemini_resp, email_used, account_id_used)) => {
                     // Capture the email from the first successful task for logging
                     if used_email.is_none() {
                         used_email = Some(email_used);
+                    }
+                    if !account_id_used.is_empty() && !used_account_ids.contains(&account_id_used) {
+                        used_account_ids.push(account_id_used);
                     }
                     let raw = gemini_resp.get("response").unwrap_or(&gemini_resp);
                     if let Some(parts) = raw
@@ -6860,10 +7093,12 @@ pub async fn handle_images_generations_internal(
         "data": images
     });
 
-    // [FIX] 图像生成成功后触发配额刷新 (Issue #1995)
-    tokio::spawn(async move {
-        let _ = account::refresh_all_quotas_logic().await;
-    });
+    // [FIX] 图像生成成功后仅刷新实际使用的账号配额 (Issue #1995)
+    if !state.token_manager.is_silent_mode() && !used_account_ids.is_empty() {
+        tokio::spawn(async move {
+            let _ = account::refresh_accounts_quotas_by_ids(&used_account_ids).await;
+        });
+    }
 
     let email_header = used_email.unwrap_or_default();
     Ok((email_header, openai_response))
@@ -6985,16 +7220,33 @@ pub async fn handle_images_edits(
         return Err((StatusCode::BAD_REQUEST, "Missing prompt".to_string()));
     }
 
+    let allowed_accounts = user_identity
+        .as_ref()
+        .and_then(|id| id.allowed_accounts())
+        .cloned();
+
     // [MODEL GATE] 生图编辑同样在选号前做存在性校验（网关自答，不罚号）
-    if let Some((status, reason)) = crate::proxy::common::model_gate::gate_inbound_model_exists(
+    let gated_img_model = match crate::proxy::common::model_gate::gate_inbound_model_exists_scoped(
         Some(model.as_str()),
         &state.custom_mapping,
         &state.token_manager,
+        allowed_accounts.as_ref(),
     )
     .await
-    .rejection()
     {
-        return Err((status, reason.to_string()));
+        decision if decision.rejection().is_some() => {
+            let (status, reason) = decision.rejection().unwrap();
+            return Err((status, reason.to_string()));
+        }
+        decision => decision.allowed_model().map(str::to_string),
+    };
+    if user_identity.as_ref().is_some_and(|e| {
+        !e.0.allows_model_request(model.as_str(), gated_img_model.as_deref())
+    }) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Model '{}' is not permitted for this API token", model),
+        ));
     }
     let affinity_key = crate::proxy::thinking_store::SessionScope::resolve(
         &headers,
@@ -7066,6 +7318,7 @@ pub async fn handle_images_edits(
         let model_to_use = clean_model_name.clone();
         let image_scheduler = image_scheduler.clone();
         let affinity_key = affinity_key.clone();
+        let allowed_accounts = allowed_accounts.clone();
 
         tasks.spawn(async move {
             let mut image_permit = None;
@@ -7096,12 +7349,13 @@ pub async fn handle_images_edits(
                     } else {
                         drop(image_permit.take());
                         match token_manager
-                            .get_image_token(
+                            .get_image_token_scoped(
                                 force_rotate,
                                 Some(&affinity_key),
                                 image_account_selection_target(&model_to_use),
                                 &image_scheduler,
                                 request_timeout,
+                                allowed_accounts.as_ref(),
                             )
                             .await
                         {
@@ -7276,7 +7530,7 @@ pub async fn handle_images_edits(
                                         &account_id,
                                         Some(&model_to_use),
                                     );
-                                    return Ok((json, response_format.clone(), email));
+                                    return Ok((json, response_format.clone(), email, account_id));
                                 }
 
                                 // [Fixes #3756] 上游编辑接口虽返回 200，但未包含合法图片数据
@@ -7356,14 +7610,18 @@ pub async fn handle_images_edits(
     let mut images: Vec<Value> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut used_email: Option<String> = None;
+    let mut used_account_ids: Vec<String> = Vec::new();
     let mut failure_statuses = FailureStatusTracker::default();
 
     while let Some(task) = tasks.join_next().await {
         match task {
             Ok(result) => match result {
-                Ok((gemini_resp, response_format, email_used)) => {
+                Ok((gemini_resp, response_format, email_used, account_id_used)) => {
                     if used_email.is_none() {
                         used_email = Some(email_used);
+                    }
+                    if !account_id_used.is_empty() && !used_account_ids.contains(&account_id_used) {
+                        used_account_ids.push(account_id_used);
                     }
                     let raw = gemini_resp.get("response").unwrap_or(&gemini_resp);
                     if let Some(parts) = raw
@@ -7447,9 +7705,11 @@ pub async fn handle_images_edits(
         "data": images
     });
 
-    tokio::spawn(async move {
-        let _ = account::refresh_all_quotas_logic().await;
-    });
+    if !state.token_manager.is_silent_mode() && !used_account_ids.is_empty() {
+        tokio::spawn(async move {
+            let _ = account::refresh_accounts_quotas_by_ids(&used_account_ids).await;
+        });
+    }
 
     let email_header = used_email.unwrap_or_default();
     Ok((
@@ -7483,12 +7743,28 @@ use tokio::sync::RwLock as TokioRwLock;
 
 use std::collections::HashMap;
 
-static WEBSOCKET_TOOL_CALL_CACHE: OnceLock<TokioRwLock<HashMap<String, Value>>> = OnceLock::new();
+const WEBSOCKET_TOOL_CALL_CACHE_MAX_ENTRIES: usize = 2048;
+const WEBSOCKET_TOOL_CALL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2 * 3600);
+const WEBSOCKET_SESSION_TOOL_CACHE_MAX: usize = 512;
+
+static WEBSOCKET_TOOL_CALL_CACHE: OnceLock<
+    TokioRwLock<HashMap<String, (Value, std::time::Instant)>>,
+> = OnceLock::new();
+
+pub fn websocket_tool_call_cache_len() -> usize {
+    WEBSOCKET_TOOL_CALL_CACHE
+        .get()
+        .and_then(|cache| cache.try_read().ok().map(|g| g.len()))
+        .unwrap_or(0)
+}
 
 pub fn get_cached_tool_call(call_id: &str) -> Option<Value> {
     if let Some(cache) = WEBSOCKET_TOOL_CALL_CACHE.get() {
         if let Ok(guard) = cache.try_read() {
-            return guard.get(call_id).cloned();
+            return guard
+                .get(call_id)
+                .filter(|(_, ts)| ts.elapsed() < WEBSOCKET_TOOL_CALL_CACHE_TTL)
+                .map(|(v, _)| v.clone());
         }
     }
 
@@ -7503,29 +7779,70 @@ pub fn insert_cached_tool_call(call_id: String, item: Value) {
     let cache = WEBSOCKET_TOOL_CALL_CACHE.get_or_init(|| TokioRwLock::new(HashMap::new()));
 
     if let Ok(mut guard) = cache.try_write() {
-        guard.insert(call_id, item);
+        guard.insert(call_id, (item, std::time::Instant::now()));
+        if guard.len() > WEBSOCKET_TOOL_CALL_CACHE_MAX_ENTRIES {
+            guard.retain(|_, (_, ts)| ts.elapsed() < WEBSOCKET_TOOL_CALL_CACHE_TTL);
+            if guard.len() > WEBSOCKET_TOOL_CALL_CACHE_MAX_ENTRIES {
+                let target = WEBSOCKET_TOOL_CALL_CACHE_MAX_ENTRIES * 4 / 5;
+                let remove_count = guard.len().saturating_sub(target);
+                let mut by_age: Vec<(String, std::time::Instant)> =
+                    guard.iter().map(|(k, (_, ts))| (k.clone(), *ts)).collect();
+                by_age.sort_unstable_by_key(|(_, ts)| *ts);
+                for (k, _) in by_age.into_iter().take(remove_count) {
+                    guard.remove(&k);
+                }
+            }
+        }
     }
 }
 
 #[derive(Debug, Clone)]
-
 struct WebsocketSessionState {
     last_request: Option<Value>,
     last_response_output: Value,
     last_response_id: String,
     last_response_pending_tool_call_ids: Vec<String>,
     tool_call_cache: std::collections::HashMap<String, Value>,
+    tool_call_cache_order: std::collections::VecDeque<String>,
+}
+
+impl WebsocketSessionState {
+    fn insert_tool_call(&mut self, call_id: String, item: Value) {
+        if call_id.is_empty() {
+            return;
+        }
+        let is_new = self.tool_call_cache.insert(call_id.clone(), item).is_none();
+        if is_new {
+            self.tool_call_cache_order.push_back(call_id);
+        }
+        while self.tool_call_cache.len() > WEBSOCKET_SESSION_TOOL_CACHE_MAX {
+            let Some(oldest) = self.tool_call_cache_order.pop_front() else {
+                break;
+            };
+            self.tool_call_cache.remove(&oldest);
+        }
+    }
 }
 
 pub async fn handle_responses_websocket(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
     State(state): State<AppState>,
+    user_identity: Option<
+        axum::extract::Extension<crate::proxy::middleware::auth::UserTokenIdentity>,
+    >,
 ) -> Response {
-    ws.on_upgrade(move |socket| handle_websocket_session(socket, headers, state))
+    ws.on_upgrade(move |socket| handle_websocket_session(socket, headers, state, user_identity))
 }
 
-async fn handle_websocket_session(mut socket: WebSocket, headers: HeaderMap, state: AppState) {
+async fn handle_websocket_session(
+    mut socket: WebSocket,
+    headers: HeaderMap,
+    state: AppState,
+    user_identity: Option<
+        axum::extract::Extension<crate::proxy::middleware::auth::UserTokenIdentity>,
+    >,
+) {
     tracing::info!("Codex responses websocket: client connected");
     let mut session_state = WebsocketSessionState {
         last_request: None,
@@ -7533,6 +7850,7 @@ async fn handle_websocket_session(mut socket: WebSocket, headers: HeaderMap, sta
         last_response_id: String::new(),
         last_response_pending_tool_call_ids: Vec::new(),
         tool_call_cache: std::collections::HashMap::new(),
+        tool_call_cache_order: std::collections::VecDeque::new(),
     };
 
     while let Some(msg_result) = socket.recv().await {
@@ -7628,12 +7946,25 @@ async fn handle_websocket_session(mut socket: WebSocket, headers: HeaderMap, sta
         };
 
         let openai_body = convert_codex_to_openai_request(normalized);
-        let response_result = handle_chat_completions(
-            State(state.clone()),
-            headers.clone(),
-            None,
-            None,
-            Json(openai_body),
+        let custom_tool_names =
+            crate::proxy::mappers::openai::request::collect_custom_tool_names_from_value(
+                openai_body.get("tools"),
+            );
+        let request_context = crate::proxy::pipeline::budget::RequestContext::new(
+            crate::proxy::pipeline::budget::deadline_now(),
+        );
+        if let Some(identity) = &user_identity {
+            request_context.set_model_access(identity.model_access.clone(), "");
+        }
+        let response_result = crate::proxy::pipeline::budget::scope(
+            request_context.clone(),
+            handle_chat_completions(
+                State(state.clone()),
+                headers.clone(),
+                None,
+                user_identity.clone(),
+                Json(openai_body),
+            ),
         )
         .await;
 
@@ -7679,6 +8010,7 @@ async fn handle_websocket_session(mut socket: WebSocket, headers: HeaderMap, sta
             accumulated_text: String::new(),
             tool_calls: std::collections::HashMap::new(),
             tool_calls_added: std::collections::HashSet::new(),
+            custom_tool_names,
         };
 
         let created_ev = json!({
@@ -8127,6 +8459,7 @@ fn repair_tool_calls(
 }
 
 fn convert_codex_to_openai_request(mut body: Value) -> Value {
+    merge_additional_tools_from_input(&mut body);
     let instructions = body
         .get("instructions")
         .and_then(|v| v.as_str())
@@ -8186,9 +8519,7 @@ fn convert_codex_to_openai_request(mut body: Value) -> Value {
                     } else if item_type == "web_search_call" {
                         "web_search_call".to_string()
                     } else {
-                        responses_item_tool_name(&item)
-                            .unwrap_or("unknown")
-                            .to_string()
+                        responses_qualified_tool_name(item).unwrap_or_else(|| "unknown".to_string())
                     };
                     call_id_to_name.insert(call_id.to_string(), name);
                 }
@@ -8239,7 +8570,8 @@ fn convert_codex_to_openai_request(mut body: Value) -> Value {
                     }
                 }
                 "function_call" | "custom_tool_call" | "local_shell_call" | "web_search_call" => {
-                    let mut name = responses_item_tool_name(&item).unwrap_or("unknown");
+                    let mut name = responses_qualified_tool_name(&item)
+                        .unwrap_or_else(|| "unknown".to_string());
                     let mut args_str = item
                         .get("arguments")
                         .and_then(|v| v.as_str())
@@ -8257,7 +8589,7 @@ fn convert_codex_to_openai_request(mut body: Value) -> Value {
                                 .unwrap_or_else(|_| "{}".to_string());
                         }
                     } else if item_type == "local_shell_call" || name == "local_shell_call" {
-                        name = "shell";
+                        name = "shell".to_string();
                         if let Some(action) = item.get("action") {
                             if let Some(exec) = action.get("exec") {
                                 let mut args_obj = serde_json::Map::new();
@@ -8279,7 +8611,7 @@ fn convert_codex_to_openai_request(mut body: Value) -> Value {
                             }
                         }
                     } else if item_type == "web_search_call" || name == "web_search_call" {
-                        name = "google_search";
+                        name = "google_search".to_string();
                         if let Some(action) = item.get("action") {
                             let mut args_obj = serde_json::Map::new();
                             if let Some(q) = action.get("query") {
@@ -8318,11 +8650,8 @@ fn convert_codex_to_openai_request(mut body: Value) -> Value {
                     let (mut output_str, output_media) = responses_tool_output_parts(&mut item);
 
                     let name = match call_id_to_name.get(&call_id).cloned().or_else(|| {
-                        get_cached_tool_call(&call_id).and_then(|v| {
-                            v.get("name")
-                                .and_then(|n| n.as_str())
-                                .map(|s| s.to_string())
-                        })
+                        get_cached_tool_call(&call_id)
+                            .and_then(|v| responses_qualified_tool_name(&v))
                     }) {
                         Some(name) => name,
                         None if item_type == "custom_tool_call_output" => {
@@ -8386,6 +8715,7 @@ struct TranslationState {
     accumulated_text: String,
     tool_calls: std::collections::HashMap<u32, (String, String, String, String)>,
     tool_calls_added: std::collections::HashSet<u32>,
+    custom_tool_names: std::collections::HashSet<String>,
 }
 
 async fn send_ws_event(socket: &mut WebSocket, ws_events: &mut Vec<Value>, event: &Value) {
@@ -8393,12 +8723,8 @@ async fn send_ws_event(socket: &mut WebSocket, ws_events: &mut Vec<Value>, event
     let _ = socket.send(Message::Text(event.to_string())).await;
 }
 
-async fn translate_openai_chunk_to_ws(
-    chunk: &Value,
-    state: &mut TranslationState,
-    socket: &mut WebSocket,
-    ws_events: &mut Vec<Value>,
-) {
+fn collect_openai_chunk_ws_events(chunk: &Value, state: &mut TranslationState) -> Vec<Value> {
+    let mut events = Vec::new();
     if let Some(choices) = chunk.get("choices").and_then(|c| c.as_array()) {
         for choice in choices {
             if let Some(delta) = choice.get("delta") {
@@ -8413,18 +8739,17 @@ async fn translate_openai_chunk_to_ws(
                                 idx
                             }
                         };
-                        let reasoning_ev = json!({
+                        events.push(json!({
                             "type": "response.reasoning_summary_text.delta",
                             "sequence_number": 0,
                             "item_id": &state.item_id,
                             "output_index": message_output_index,
                             "summary_index": 0,
                             "delta": reasoning
-                        });
-                        send_ws_event(socket, ws_events, &reasoning_ev).await;
+                        }));
 
                         if !state.message_item_added {
-                            let item_added = json!({
+                            events.push(json!({
                                 "type": "response.output_item.added",
                                 "output_index": message_output_index,
                                 "item": {
@@ -8435,10 +8760,8 @@ async fn translate_openai_chunk_to_ws(
                                     "status": "in_progress",
                                     "content": []
                                 }
-                            });
-                            send_ws_event(socket, ws_events, &item_added).await;
-
-                            let part_added = json!({
+                            }));
+                            events.push(json!({
                                 "type": "response.content_part.added",
                                 "item_id": &state.item_id,
                                 "output_index": message_output_index,
@@ -8447,20 +8770,18 @@ async fn translate_openai_chunk_to_ws(
                                     "type": "output_text",
                                     "text": ""
                                 }
-                            });
-                            send_ws_event(socket, ws_events, &part_added).await;
+                            }));
                             state.message_item_added = true;
                             state.content_part_added = true;
                         }
 
-                        let delta_ev = json!({
+                        events.push(json!({
                             "type": "response.output_text.delta",
                             "item_id": &state.item_id,
                             "output_index": message_output_index,
                             "content_index": 0,
                             "delta": reasoning
-                        });
-                        send_ws_event(socket, ws_events, &delta_ev).await;
+                        }));
                         state.accumulated_text.push_str(reasoning);
                     }
                 }
@@ -8477,7 +8798,7 @@ async fn translate_openai_chunk_to_ws(
                             }
                         };
                         if !state.message_item_added {
-                            let item_added = json!({
+                            events.push(json!({
                                 "type": "response.output_item.added",
                                 "output_index": message_output_index,
                                 "item": {
@@ -8488,10 +8809,8 @@ async fn translate_openai_chunk_to_ws(
                                     "status": "in_progress",
                                     "content": []
                                 }
-                            });
-                            send_ws_event(socket, ws_events, &item_added).await;
-
-                            let part_added = json!({
+                            }));
+                            events.push(json!({
                                 "type": "response.content_part.added",
                                 "item_id": &state.item_id,
                                 "output_index": message_output_index,
@@ -8500,20 +8819,18 @@ async fn translate_openai_chunk_to_ws(
                                     "type": "output_text",
                                     "text": ""
                                 }
-                            });
-                            send_ws_event(socket, ws_events, &part_added).await;
+                            }));
                             state.message_item_added = true;
                             state.content_part_added = true;
                         }
 
-                        let delta_ev = json!({
+                        events.push(json!({
                             "type": "response.output_text.delta",
                             "item_id": &state.item_id,
                             "output_index": message_output_index,
                             "content_index": 0,
                             "delta": content
-                        });
-                        send_ws_event(socket, ws_events, &delta_ev).await;
+                        }));
                         state.accumulated_text.push_str(content);
                     }
                 }
@@ -8569,37 +8886,44 @@ async fn translate_openai_chunk_to_ws(
                                     idx
                                 }
                             };
+                            let (actual_name, namespace) = split_namespace_tool_name(name);
+                            let is_custom_tool = crate::proxy::mappers::openai::is_custom_tool_name(
+                                name,
+                                &actual_name,
+                                &state.custom_tool_names,
+                            );
 
                             if !state.tool_calls_added.contains(&tc_idx) {
-                                let (actual_name, namespace) = split_namespace_tool_name(name);
                                 let mut item_obj = serde_json::json!({
                                     "id": tool_item_id,
-                                    "type": "function_call",
+                                    "type": if is_custom_tool { "custom_tool_call" } else { "function_call" },
                                     "status": "in_progress",
                                     "name": actual_name,
                                     "call_id": call_id,
-                                    "arguments": ""
                                 });
+                                if is_custom_tool {
+                                    item_obj["input"] = json!("");
+                                } else {
+                                    item_obj["arguments"] = json!("");
+                                }
                                 if let Some(ns) = namespace {
                                     item_obj["namespace"] = json!(ns);
                                 }
-                                let tool_added = json!({
+                                events.push(json!({
                                     "type": "response.output_item.added",
                                     "output_index": tool_output_index,
                                     "item": item_obj
-                                });
-                                send_ws_event(socket, ws_events, &tool_added).await;
+                                }));
                                 state.tool_calls_added.insert(tc_idx);
                             }
 
-                            if !tc_args.is_empty() {
-                                let args_delta = json!({
+                            if !is_custom_tool && !tc_args.is_empty() {
+                                events.push(json!({
                                     "type": "response.function_call_arguments.delta",
                                     "item_id": tool_item_id,
                                     "output_index": tool_output_index,
                                     "delta": tc_args
-                                });
-                                send_ws_event(socket, ws_events, &args_delta).await;
+                                }));
                             }
                         }
                     }
@@ -8607,14 +8931,26 @@ async fn translate_openai_chunk_to_ws(
             }
         }
     }
+    events
 }
 
-async fn finalize_ws_events(
+async fn translate_openai_chunk_to_ws(
+    chunk: &Value,
     state: &mut TranslationState,
     socket: &mut WebSocket,
-    session_state: &mut WebsocketSessionState,
     ws_events: &mut Vec<Value>,
-) -> Value {
+) {
+    let events = collect_openai_chunk_ws_events(chunk, state);
+    for event in &events {
+        send_ws_event(socket, ws_events, event).await;
+    }
+}
+
+fn collect_ws_finalize_events(
+    state: &mut TranslationState,
+    session_state: &mut WebsocketSessionState,
+) -> (Vec<Value>, Value) {
+    let mut events = Vec::new();
     let mut output_items = Vec::new();
     let mut tool_keys: Vec<u32> = state.tool_calls.keys().cloned().collect();
     tool_keys.sort();
@@ -8630,39 +8966,69 @@ async fn finalize_ws_events(
                     idx
                 }
             };
-            let args_done = json!({
-                "type": "response.function_call_arguments.done",
-                "item_id": tool_item_id,
-                "output_index": tool_output_index,
-                "arguments": args
-            });
-            send_ws_event(socket, ws_events, &args_done).await;
-
             let (actual_name, namespace) = split_namespace_tool_name(name);
+            let is_custom_tool = crate::proxy::mappers::openai::is_custom_tool_name(
+                name,
+                &actual_name,
+                &state.custom_tool_names,
+            );
+            let final_payload = if is_custom_tool {
+                crate::proxy::mappers::openai::extract_custom_tool_input(args)
+            } else {
+                args.clone()
+            };
+
+            if is_custom_tool {
+                if !final_payload.is_empty() {
+                    events.push(json!({
+                        "type": "response.custom_tool_call_input.delta",
+                        "item_id": tool_item_id,
+                        "output_index": tool_output_index,
+                        "call_id": call_id,
+                        "delta": &final_payload
+                    }));
+                }
+                events.push(json!({
+                    "type": "response.custom_tool_call_input.done",
+                    "item_id": tool_item_id,
+                    "output_index": tool_output_index,
+                    "call_id": call_id,
+                    "input": &final_payload
+                }));
+            } else {
+                events.push(json!({
+                    "type": "response.function_call_arguments.done",
+                    "item_id": tool_item_id,
+                    "output_index": tool_output_index,
+                    "arguments": &final_payload
+                }));
+            }
+
             let mut item_obj = serde_json::json!({
                 "id": tool_item_id,
-                "type": "function_call",
+                "type": if is_custom_tool { "custom_tool_call" } else { "function_call" },
                 "status": "completed",
                 "name": actual_name,
                 "call_id": call_id,
-                "arguments": args
             });
+            if is_custom_tool {
+                item_obj["input"] = json!(&final_payload);
+            } else {
+                item_obj["arguments"] = json!(&final_payload);
+            }
             if let Some(ns) = namespace {
                 item_obj["namespace"] = json!(ns);
             }
 
-            let tool_done = json!({
+            events.push(json!({
                 "type": "response.output_item.done",
                 "output_index": tool_output_index,
                 "item": item_obj
-            });
-            send_ws_event(socket, ws_events, &tool_done).await;
+            }));
 
             let tc_val = item_obj.clone();
 
-            session_state
-                .tool_call_cache
-                .insert(call_id.clone(), tc_val.clone());
+            session_state.insert_tool_call(call_id.clone(), tc_val.clone());
             insert_cached_tool_call(call_id.clone(), tc_val.clone());
             output_items.push(tc_val);
         }
@@ -8670,16 +9036,14 @@ async fn finalize_ws_events(
 
     if state.message_item_added {
         let message_output_index = state.message_output_index.unwrap_or(0);
-        let text_done = json!({
+        events.push(json!({
             "type": "response.output_text.done",
             "item_id": &state.item_id,
             "output_index": message_output_index,
             "content_index": 0,
             "text": &state.accumulated_text
-        });
-        send_ws_event(socket, ws_events, &text_done).await;
-
-        let part_done = json!({
+        }));
+        events.push(json!({
             "type": "response.content_part.done",
             "item_id": &state.item_id,
             "output_index": message_output_index,
@@ -8688,10 +9052,8 @@ async fn finalize_ws_events(
                 "type": "output_text",
                 "text": &state.accumulated_text
             }
-        });
-        send_ws_event(socket, ws_events, &part_done).await;
-
-        let message_done = json!({
+        }));
+        events.push(json!({
             "type": "response.output_item.done",
             "output_index": message_output_index,
             "item": {
@@ -8705,8 +9067,7 @@ async fn finalize_ws_events(
                     "text": &state.accumulated_text
                 }]
             }
-        });
-        send_ws_event(socket, ws_events, &message_done).await;
+        }));
 
         output_items.push(json!({
             "id": &state.item_id,
@@ -8721,7 +9082,7 @@ async fn finalize_ws_events(
         }));
     }
 
-    let completed_ev = json!({
+    events.push(json!({
         "type": "response.completed",
         "response": {
             "id": &state.response_id,
@@ -8729,8 +9090,300 @@ async fn finalize_ws_events(
             "status": "completed",
             "output": output_items
         }
-    });
-    send_ws_event(socket, ws_events, &completed_ev).await;
+    }));
 
-    json!(output_items)
+    (events, json!(output_items))
+}
+
+async fn finalize_ws_events(
+    state: &mut TranslationState,
+    socket: &mut WebSocket,
+    session_state: &mut WebsocketSessionState,
+    ws_events: &mut Vec<Value>,
+) -> Value {
+    let (events, output_items) = collect_ws_finalize_events(state, session_state);
+    for event in &events {
+        send_ws_event(socket, ws_events, event).await;
+    }
+    output_items
+}
+
+#[cfg(test)]
+mod ws_session_cache_tests {
+    use super::*;
+
+    #[test]
+    fn websocket_session_tool_call_cache_enforces_fifo_cap() {
+        let mut session_state = WebsocketSessionState {
+            last_request: None,
+            last_response_output: json!([]),
+            last_response_id: String::new(),
+            last_response_pending_tool_call_ids: Vec::new(),
+            tool_call_cache: std::collections::HashMap::new(),
+            tool_call_cache_order: std::collections::VecDeque::new(),
+        };
+
+        for i in 0..1000 {
+            session_state.insert_tool_call(format!("call_{i}"), json!({ "idx": i }));
+        }
+
+        assert_eq!(
+            session_state.tool_call_cache.len(),
+            WEBSOCKET_SESSION_TOOL_CACHE_MAX
+        );
+        assert!(!session_state.tool_call_cache.contains_key("call_0"));
+        assert!(!session_state.tool_call_cache.contains_key("call_487"));
+        assert!(session_state.tool_call_cache.contains_key("call_488"));
+        assert!(session_state.tool_call_cache.contains_key("call_999"));
+    }
+
+    #[test]
+    fn convert_codex_request_merges_additional_tools_and_qualifies_namespace_history() {
+        let codex_req = json!({
+            "model": "gpt-5.4",
+            "instructions": "You are helpful.",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "read_file",
+                    "parameters": { "type": "object", "properties": {} }
+                },
+                {
+                    "type": "namespace",
+                    "name": "functions",
+                    "tools": [
+                        { "type": "custom", "name": "exec", "description": "Run cmd" }
+                    ]
+                }
+            ],
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "tools": [
+                        { "type": "custom", "name": "apply_patch", "description": "Patch" },
+                        {
+                            "type": "namespace",
+                            "name": "functions",
+                            "tools": [
+                                { "type": "function", "name": "functions_list", "parameters": { "type": "object", "properties": {} } }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "hi" }]
+                },
+                {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "namespace": "functions",
+                    "call_id": "call_ns_1",
+                    "input": "pwd"
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_ns_1",
+                    "output": "/tmp"
+                },
+                {
+                    "type": "function_call",
+                    "name": "js",
+                    "namespace": "mcp__node_repl",
+                    "call_id": "call_mcp_1",
+                    "arguments": "{\"code\":\"1+1\"}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_mcp_1",
+                    "output": "2"
+                }
+            ]
+        });
+
+        let converted = convert_codex_to_openai_request(codex_req);
+        let tools = converted["tools"].as_array().expect("tools array");
+        let tool_names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(tool_names.contains(&"read_file"));
+        assert!(tool_names.contains(&"apply_patch"));
+
+        let functions_ns = tools
+            .iter()
+            .find(|t| {
+                t.get("type").and_then(Value::as_str) == Some("namespace")
+                    && t.get("name").and_then(Value::as_str) == Some("functions")
+            })
+            .expect("functions namespace");
+        let ns_tool_names: Vec<&str> = functions_ns["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(ns_tool_names.contains(&"exec"));
+        assert!(ns_tool_names.contains(&"functions_list"));
+
+        let messages = converted["messages"].as_array().expect("messages");
+        assert_eq!(
+            messages[2]["tool_calls"][0]["function"]["name"],
+            "functions__exec"
+        );
+        assert_eq!(
+            messages[2]["tool_calls"][0]["function"]["arguments"],
+            "{\"input\":\"pwd\"}"
+        );
+        assert_eq!(messages[3]["role"], "tool");
+        assert_eq!(messages[3]["name"], "functions__exec");
+
+        assert_eq!(
+            messages[4]["tool_calls"][0]["function"]["name"],
+            "mcp__node_repl__js"
+        );
+        assert_eq!(messages[5]["role"], "tool");
+        assert_eq!(messages[5]["name"], "mcp__node_repl__js");
+    }
+
+    #[test]
+    fn non_streaming_and_ws_responses_handle_custom_exec_vs_regular_exec() {
+        let mut custom_names = std::collections::HashSet::new();
+        custom_names.insert("functions__exec".to_string());
+
+        let chat_response: OpenAIResponse = serde_json::from_value(json!({
+            "id": "chatcmpl_custom",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gemini-3.8-flash-high",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_custom_1",
+                            "type": "function",
+                            "function": {
+                                "name": "functions__exec",
+                                "arguments": "{\"input\":\"pwd\"}"
+                            }
+                        },
+                        {
+                            "id": "call_fn_1",
+                            "type": "function",
+                            "function": {
+                                "name": "exec",
+                                "arguments": "{\"input\":\"pwd\"}"
+                            }
+                        }
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }))
+        .expect("chat response");
+
+        let resp = convert_chat_response_to_responses_with_custom_tools(
+            &chat_response,
+            false,
+            &custom_names,
+        );
+        let output = resp["output"].as_array().expect("output array");
+        assert_eq!(output[0]["type"], "custom_tool_call");
+        assert_eq!(output[0]["name"], "exec");
+        assert_eq!(output[0]["namespace"], "functions");
+        assert_eq!(output[0]["input"], "pwd");
+
+        assert_eq!(output[1]["type"], "function_call");
+        assert_eq!(output[1]["name"], "exec");
+        assert_eq!(output[1]["arguments"], "{\"input\":\"pwd\"}");
+
+        let mut ws_session = WebsocketSessionState {
+            last_request: None,
+            last_response_output: json!([]),
+            last_response_id: String::new(),
+            last_response_pending_tool_call_ids: Vec::new(),
+            tool_call_cache: std::collections::HashMap::new(),
+            tool_call_cache_order: std::collections::VecDeque::new(),
+        };
+        let mut state = TranslationState {
+            response_id: "resp_ws_1".to_string(),
+            item_id: "item_ws_1".to_string(),
+            message_output_index: None,
+            next_output_index: 0,
+            tool_output_indices: std::collections::HashMap::new(),
+            message_item_added: false,
+            content_part_added: false,
+            accumulated_text: String::new(),
+            tool_calls: std::collections::HashMap::new(),
+            tool_calls_added: std::collections::HashSet::new(),
+            custom_tool_names: custom_names,
+        };
+
+        let mut ws_events = Vec::new();
+        ws_events.extend(collect_openai_chunk_ws_events(
+            &json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_ws_custom",
+                                "function": { "name": "functions__exec", "arguments": "{\"inp" }
+                            },
+                            {
+                                "index": 1,
+                                "id": "call_ws_fn",
+                                "function": { "name": "exec", "arguments": "{\"input\":\"ok\"}" }
+                            }
+                        ]
+                    }
+                }]
+            }),
+            &mut state,
+        ));
+        ws_events.extend(collect_openai_chunk_ws_events(
+            &json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "function": { "arguments": "ut\":\"ls -la\"}" }
+                            }
+                        ]
+                    }
+                }]
+            }),
+            &mut state,
+        ));
+        let (final_events, completed_output) =
+            collect_ws_finalize_events(&mut state, &mut ws_session);
+        ws_events.extend(final_events);
+
+        let custom_delta = ws_events
+            .iter()
+            .find(|e| e["type"] == "response.custom_tool_call_input.delta")
+            .expect("ws custom delta");
+        assert_eq!(custom_delta["delta"], "ls -la");
+
+        let custom_done = ws_events
+            .iter()
+            .find(|e| e["type"] == "response.custom_tool_call_input.done")
+            .expect("ws custom done");
+        assert_eq!(custom_done["input"], "ls -la");
+
+        let out_arr = completed_output.as_array().expect("completed output");
+        assert_eq!(out_arr[0]["type"], "custom_tool_call");
+        assert_eq!(out_arr[0]["name"], "exec");
+        assert_eq!(out_arr[0]["namespace"], "functions");
+        assert_eq!(out_arr[0]["input"], "ls -la");
+
+        assert_eq!(out_arr[1]["type"], "function_call");
+        assert_eq!(out_arr[1]["name"], "exec");
+        assert_eq!(out_arr[1]["arguments"], "{\"input\":\"ok\"}");
+    }
 }

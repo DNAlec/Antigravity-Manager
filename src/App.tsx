@@ -16,6 +16,7 @@ import { UpdateNotification } from './components/UpdateNotification';
 import SuggestionDeleteThinkingModal from './components/common/SuggestionDeleteThinkingModal';
 import DebugConsole from './components/debug/DebugConsole';
 import { useCallback, useEffect, useState } from 'react';
+import { MotionConfig } from 'framer-motion';
 import { useConfigStore, normalizeLanguageCode } from './stores/useConfigStore';
 import { useAccountStore } from './stores/useAccountStore';
 import { useViewStore } from './stores/useViewStore';
@@ -101,6 +102,7 @@ function App() {
     const currentLang = normalizeLanguageCode(i18n.language);
     if (targetLang !== currentLang) {
       i18n.changeLanguage(targetLang);
+      document.documentElement.lang = targetLang;
       document.documentElement.dir = targetLang === 'ar' ? 'rtl' : 'ltr';
     }
   }, [config?.language]);
@@ -159,7 +161,7 @@ function App() {
     // 监听托盘显示主窗口事件
     unlistenPromises.push(
       listen('tray://show-window', async () => {
-        if (!isTauri() && useViewStore.getState().isMiniView) {
+        if (useViewStore.getState().isMiniView) {
           useViewStore.getState().setMiniView(false);
         }
       })
@@ -193,6 +195,7 @@ function App() {
           if (cfg.language) {
             const normalized = normalizeLanguageCode(cfg.language);
             i18n.changeLanguage(normalized);
+            document.documentElement.lang = normalized;
             document.documentElement.dir = normalized === 'ar' ? 'rtl' : 'ltr';
           }
         }
@@ -215,6 +218,7 @@ function App() {
           if (cfg.language) {
             const normalized = normalizeLanguageCode(cfg.language);
             i18n.changeLanguage(normalized);
+            document.documentElement.lang = normalized;
             document.documentElement.dir = normalized === 'ar' ? 'rtl' : 'ltr';
           }
         }
@@ -241,6 +245,7 @@ function App() {
         const lang = event.payload.language;
         const normalized = normalizeLanguageCode(lang);
         i18n.changeLanguage(normalized);
+        document.documentElement.lang = normalized;
         document.documentElement.dir = normalized === 'ar' ? 'rtl' : 'ltr';
         void useConfigStore.getState().loadConfig();
       })
@@ -345,14 +350,19 @@ function App() {
       }
     }
     return (
-      <AdminAuthGuard>
-        <ThemeManager />
-        <MiniView />
-      </AdminAuthGuard>
+      <MotionConfig reducedMotion="user">
+        <MotionConfig reducedMotion="user">
+    <AdminAuthGuard>
+          <ThemeManager />
+          <MiniView />
+        </AdminAuthGuard>
+    </MotionConfig>
+      </MotionConfig>
     );
   }
 
   return (
+    <MotionConfig reducedMotion="user">
     <AdminAuthGuard>
       <ThemeManager />
       <ZoomManager />
@@ -363,6 +373,7 @@ function App() {
       )}
       <RouterProvider router={router} />
     </AdminAuthGuard>
+    </MotionConfig>
   );
 }
 

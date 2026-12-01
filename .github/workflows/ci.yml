@@ -88,3 +88,21 @@ jobs:
         run: |
           cd src-tauri
           cargo clippy --all-targets --all-features
+
+      - name: Compile critical-path Rust test binary
+        timeout-minutes: 20
+        run: cd src-tauri && cargo test --lib --no-run
+
+      - name: Run critical-path offline regressions
+        timeout-minutes: 5
+        run: >-
+          cd src-tauri && cargo test --lib -- --test-threads=1
+          models::official_model::tests models::account::tests modules::config::tests
+          modules::integration::tests proxy::config::tests proxy::middleware::auth::tests
+          proxy::common::model_mapping::tests proxy::common::model_gate::tests
+          proxy::mappers::common_utils::tests proxy::tests::quota_protection
+          proxy::tests::ultra_priority_tests utils::fs::tests utils::crypto::tests
+          proxy::server::admin_parity_tests proxy::tests::review_regressions
+          proxy::pipeline::count_tokens::tests proxy::pipeline::terminal::tests
+          commands::proxy_pool::tests proxy::proxy_pool::tests
+          proxy::upstream::client::tests::count_transport_blocks_denied_fallback_resource_before_network

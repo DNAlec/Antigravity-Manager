@@ -24,6 +24,7 @@ const UNSUPPORTED_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CountError {
+    Forbidden,
     InvalidRequest,
     Transport,
     Http(u16),
@@ -35,6 +36,7 @@ pub enum CountError {
 impl CountError {
     pub fn message(self) -> &'static str {
         match self {
+            Self::Forbidden => "Model is not permitted for this API token",
             Self::InvalidRequest => "Invalid countTokens request",
             Self::Transport => "Token counting upstream is unavailable",
             Self::Http(_) => "Token counting request was rejected by upstream",
@@ -48,6 +50,7 @@ impl CountError {
 
     pub fn status(self) -> u16 {
         match self {
+            Self::Forbidden => 403,
             Self::InvalidRequest => 400,
             Self::Http(code) if (400..600).contains(&code) => code,
             Self::Timeout => 504,
@@ -83,7 +86,15 @@ pub fn model_candidates(target: &str) -> Vec<String> {
     let mut current = target.trim().trim_start_matches("models/").to_string();
     let mut candidates = vec![current.clone()];
     while candidates.len() < MAX_CANDIDATES {
-        let next = crate::proxy::common::model_mapping::strip_tier_suffix(&current);
+        let mut next = crate::proxy::common::model_mapping::strip_tier_suffix(&current);
+        // Generation collapses compound tier/effort suffixes in one step. Counting
+        // probes capabilities, so retain the intermediate tiered resource too.
+        if current[next.len()..]
+            .to_ascii_lowercase()
+            .starts_with("-tiered-")
+        {
+            next = current[..next.len() + "-tiered".len()].to_string();
+        }
         if next.is_empty() || next == current {
             break;
         }
