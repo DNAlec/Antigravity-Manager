@@ -45,7 +45,7 @@ function Settings() {
     const { config, loadConfig, saveConfig, updateLanguage, updateTheme } = useConfigStore();
     const { enable, disable, isEnabled } = useDebugConsole();
     const [activeTab, setActiveTab] = useState<'general' | 'account' | 'proxy' | 'advanced' | 'debug' | 'about'>('general');
-    const [appVersion, setAppVersion] = useState<string>('5.0.5-beta.8-fork.1');
+    const [appVersion, setAppVersion] = useState<string>('5.0.5-beta.8-fork.2');
     const [formData, setFormData, draftConflict, resetDraft] = useConfigDraft<AppConfig>(config, {
         language: 'zh',
         theme: 'system',
